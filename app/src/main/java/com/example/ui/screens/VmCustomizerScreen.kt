@@ -36,8 +36,10 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.filled.BatteryChargingFull
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Image
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Card
@@ -50,12 +52,12 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Scaffold
+import androidx.compose.material3.ScrollableTabRow
 import androidx.compose.material3.Slider
 import androidx.compose.material3.SliderDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Tab
-import androidx.compose.material3.TabRow
 import androidx.compose.material3.Text
 import androidx.compose.material3.TopAppBar
 import androidx.compose.material3.TopAppBarDefaults
@@ -99,12 +101,13 @@ fun VmCustomizerScreen(
     onUpdateVm: (VirtualDeviceEntity) -> Unit,
     onClearCache: (Long) -> Unit,
     onBootVm: (Long) -> Unit,
-    onBack: () -> Unit
+    onBack: () -> Unit,
+    onShufflePersona: () -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Storage", "Hardware", "Software", "Style")
+    val tabs = listOf("Storage", "Hardware", "OS", "Style", "Identity")
     val accent = AccentPaletteOption.fromKey(vm.accentColorKey).color
 
     Scaffold(
@@ -158,10 +161,11 @@ fun VmCustomizerScreen(
                 .padding(innerPadding),
             horizontalAlignment = Alignment.CenterHorizontally
         ) {
-            TabRow(
+            ScrollableTabRow(
                 selectedTabIndex = selectedTab,
                 containerColor = MaterialTheme.colorScheme.surface,
                 contentColor = accent,
+                edgePadding = 12.dp,
                 modifier = Modifier.widthIn(max = 680.dp)
             ) {
                 tabs.forEachIndexed { index, title ->
@@ -211,6 +215,14 @@ fun VmCustomizerScreen(
                             vm = vm,
                             accent = accent,
                             onUpdateVm = onUpdateVm
+                        )
+                    }
+                    4 -> item {
+                        IdentityCustomizerSection(
+                            vm = vm,
+                            accent = accent,
+                            onUpdateVm = onUpdateVm,
+                            onShufflePersona = onShufflePersona
                         )
                     }
                 }
@@ -867,6 +879,158 @@ private fun StyleCustomizerSection(
                         label = { Text(nav.label) }
                     )
                 }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun IdentityCustomizerSection(
+    vm: VirtualDeviceEntity,
+    accent: Color,
+    onUpdateVm: (VirtualDeviceEntity) -> Unit,
+    onShufflePersona: () -> Unit
+) {
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        CustomizerCard(title = "Pre-Default Auto-Fill Persona") {
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.SpaceBetween,
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    Icon(Icons.Default.Person, contentDescription = null, tint = accent)
+                    Text(
+                        text = "Unique identity used automatically during Smart Fill & Smart Unique Sync",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                }
+                OutlinedButton(
+                    onClick = onShufflePersona,
+                    modifier = Modifier.testTag("shuffle_persona_btn")
+                ) {
+                    Icon(Icons.Default.Shuffle, contentDescription = "Generate random persona", modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(4.dp))
+                    Text("Shuffle")
+                }
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = vm.personaFirstName,
+                    onValueChange = { onUpdateVm(vm.copy(personaFirstName = it)) },
+                    label = { Text("First Name") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = vm.personaLastName,
+                    onValueChange = { onUpdateVm(vm.copy(personaLastName = it)) },
+                    label = { Text("Last Name") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = vm.personaUsername,
+                    onValueChange = { onUpdateVm(vm.copy(personaUsername = it)) },
+                    label = { Text("Username") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = vm.personaDob,
+                    onValueChange = { onUpdateVm(vm.copy(personaDob = it)) },
+                    label = { Text("DOB (YYYY-MM-DD)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            OutlinedTextField(
+                value = vm.personaEmail,
+                onValueChange = { onUpdateVm(vm.copy(personaEmail = it)) },
+                label = { Text("Email / Gmail Address") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = vm.personaPhone,
+                    onValueChange = { onUpdateVm(vm.copy(personaPhone = it)) },
+                    label = { Text("Phone Number") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = vm.personaPassword,
+                    onValueChange = { onUpdateVm(vm.copy(personaPassword = it)) },
+                    label = { Text("Default Password") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Text("Gender (Auto-Select Radio / Dropdown)", style = MaterialTheme.typography.titleMedium)
+            FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                listOf("Male", "Female", "Other").forEach { g ->
+                    FilterChip(
+                        selected = vm.personaGender.equals(g, ignoreCase = true),
+                        onClick = { onUpdateVm(vm.copy(personaGender = g)) },
+                        label = { Text(g) }
+                    )
+                }
+            }
+        }
+
+        CustomizerCard(title = "Address & Location Details") {
+            OutlinedTextField(
+                value = vm.personaAddress,
+                onValueChange = { onUpdateVm(vm.copy(personaAddress = it)) },
+                label = { Text("Street / House Address") },
+                singleLine = true,
+                modifier = Modifier.fillMaxWidth()
+            )
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = vm.personaCity,
+                    onValueChange = { onUpdateVm(vm.copy(personaCity = it)) },
+                    label = { Text("City") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = vm.personaState,
+                    onValueChange = { onUpdateVm(vm.copy(personaState = it)) },
+                    label = { Text("State") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = vm.personaPinCode,
+                    onValueChange = { onUpdateVm(vm.copy(personaPinCode = it)) },
+                    label = { Text("PIN / Zip Code") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = vm.personaCountry,
+                    onValueChange = { onUpdateVm(vm.copy(personaCountry = it)) },
+                    label = { Text("Country") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
             }
         }
     }

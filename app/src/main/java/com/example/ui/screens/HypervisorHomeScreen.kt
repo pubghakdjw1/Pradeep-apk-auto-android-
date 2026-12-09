@@ -15,6 +15,7 @@ import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.navigationBars
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
@@ -26,6 +27,7 @@ import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.items
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
@@ -35,8 +37,10 @@ import androidx.compose.material.icons.filled.DeleteOutline
 import androidx.compose.material.icons.filled.LightMode
 import androidx.compose.material.icons.filled.Memory
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Remove
 import androidx.compose.material.icons.filled.SdStorage
 import androidx.compose.material.icons.filled.Settings
+import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Speed
 import androidx.compose.material.icons.filled.Sync
@@ -60,6 +64,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateListOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -96,6 +101,7 @@ fun HypervisorHomeScreen(
     onCloneVm: (VirtualDeviceEntity) -> Unit,
     onDeleteVm: (VirtualDeviceEntity) -> Unit,
     onCreateVm: (VmPresetTemplate, String, Int, Int, Int, String, String, String, String, String, String, String) -> Unit,
+    onCreateRandomVm: () -> Unit,
     onToggleHostDark: (Boolean) -> Unit,
     onToggleFastBoot: (Boolean) -> Unit,
     onToggleAutoBoot: (Boolean) -> Unit
@@ -109,16 +115,28 @@ fun HypervisorHomeScreen(
         containerColor = MaterialTheme.colorScheme.background,
         contentWindowInsets = WindowInsets(0),
         floatingActionButton = {
-            ExtendedFloatingActionButton(
-                onClick = { showCreateSheet = true },
-                modifier = Modifier
-                    .windowInsetsPadding(WindowInsets.navigationBars)
-                    .testTag("create_vm_fab"),
-                containerColor = MaterialTheme.colorScheme.primary,
-                contentColor = MaterialTheme.colorScheme.onPrimary,
-                icon = { Icon(Icons.Default.Add, contentDescription = "Create Virtual Android") },
-                text = { Text("New Virtual OS", style = MaterialTheme.typography.labelLarge) }
-            )
+            Row(
+                modifier = Modifier.windowInsetsPadding(WindowInsets.navigationBars),
+                horizontalArrangement = Arrangement.spacedBy(10.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                ExtendedFloatingActionButton(
+                    onClick = onCreateRandomVm,
+                    modifier = Modifier.testTag("quick_random_vm_fab"),
+                    containerColor = MaterialTheme.colorScheme.secondaryContainer,
+                    contentColor = MaterialTheme.colorScheme.onSecondaryContainer,
+                    icon = { Icon(Icons.Default.Shuffle, contentDescription = "Create random Virtual Android") },
+                    text = { Text("Random OS", style = MaterialTheme.typography.labelLarge) }
+                )
+                ExtendedFloatingActionButton(
+                    onClick = { showCreateSheet = true },
+                    modifier = Modifier.testTag("create_vm_fab"),
+                    containerColor = MaterialTheme.colorScheme.primary,
+                    contentColor = MaterialTheme.colorScheme.onPrimary,
+                    icon = { Icon(Icons.Default.Add, contentDescription = "Create Virtual Android") },
+                    text = { Text("New OS", style = MaterialTheme.typography.labelLarge) }
+                )
+            }
         }
     ) { innerPadding ->
         Box(
@@ -153,8 +171,7 @@ fun HypervisorHomeScreen(
                 item {
                     MultiDeviceSyncCard(
                         deviceCount = uiState.devices.size,
-                        onLaunch2x = { onQuickLaunchMulti(2) },
-                        onLaunch3x = { onQuickLaunchMulti(3) },
+                        onLaunchCount = onQuickLaunchMulti,
                         onOpenPicker = { showMultiPicker = true }
                     )
                 }
@@ -213,54 +230,80 @@ fun HypervisorHomeScreen(
 
     if (showMultiPicker) {
         val selectedIds = remember(uiState.devices) {
-            mutableStateListOf<Long>().apply { addAll(uiState.devices.take(2).map { it.id }) }
+            mutableStateListOf<Long>().apply { addAll(uiState.devices.take(4).map { it.id }) }
         }
         AlertDialog(
             onDismissRequest = { showMultiPicker = false },
-            title = { Text("Run Multiple Devices + Sync") },
+            title = { Text("Pick Devices for Front + Queue Sync") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        "Pick devices to boot simultaneously. Actions in any one device will automatically mirror to all selected devices.",
+                        "Choose up to 24 devices. 1 runs in Front Stage; all others execute synced tasks in the live line-by-line worker queue below.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
-                    uiState.devices.forEach { dev ->
-                        val checked = dev.id in selectedIds
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(8.dp)
-                        ) {
-                            Checkbox(
-                                checked = checked,
-                                onCheckedChange = { isChecked ->
-                                    if (isChecked) {
-                                        if (selectedIds.size < 6) selectedIds.add(dev.id)
-                                    } else {
-                                        selectedIds.remove(dev.id)
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .heightIn(max = 280.dp)
+                            .verticalScroll(rememberScrollState()),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        uiState.devices.forEach { dev ->
+                            val checked = dev.id in selectedIds
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Checkbox(
+                                    checked = checked,
+                                    onCheckedChange = { isChecked ->
+                                        if (isChecked) {
+                                            if (selectedIds.size < 24) selectedIds.add(dev.id)
+                                        } else {
+                                            selectedIds.remove(dev.id)
+                                        }
                                     }
-                                }
-                            )
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(dev.name, style = MaterialTheme.typography.bodyMedium)
-                                Text(
-                                    "${dev.manufacturer} ${dev.deviceModel} · ${VirtualAndroidVersion.fromApi(dev.androidVersionApi).label}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                Column(modifier = Modifier.weight(1f)) {
+                                    Text(
+                                        dev.name,
+                                        style = MaterialTheme.typography.bodyMedium,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        "${dev.manufacturer} ${dev.deviceModel} · ${VirtualAndroidVersion.fromApi(dev.androidVersionApi).label}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
                             }
                         }
                     }
-                    if (uiState.devices.size < 2) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         OutlinedButton(
                             onClick = {
-                                showMultiPicker = false
-                                onQuickLaunchMulti(2)
+                                selectedIds.clear()
+                                selectedIds.addAll(uiState.devices.take(24).map { it.id })
                             },
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.weight(1f)
                         ) {
-                            Text("Auto-Create 2nd Device & Run Both")
+                            Text("Select All (${uiState.devices.size.coerceAtMost(24)})", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onCreateRandomVm,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Icon(Icons.Default.Shuffle, contentDescription = null, modifier = Modifier.size(14.dp))
+                            Spacer(Modifier.width(4.dp))
+                            Text("+1 Random", style = MaterialTheme.typography.labelSmall)
                         }
                     }
                 }
@@ -312,39 +355,135 @@ fun HypervisorHomeScreen(
 @Composable
 private fun MultiDeviceSyncCard(
     deviceCount: Int,
-    onLaunch2x: () -> Unit,
-    onLaunch3x: () -> Unit,
+    onLaunchCount: (Int) -> Unit,
     onOpenPicker: () -> Unit
 ) {
+    var selectedCount by remember { mutableIntStateOf(6) }
+    val presets = remember { listOf(2, 4, 6, 8, 10, 12, 16) }
+
     Card(
         modifier = Modifier
             .fillMaxWidth()
             .padding(horizontal = 20.dp),
-        colors = CardDefaults.cardColors(containerColor = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.35f)),
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+        colors = CardDefaults.cardColors(containerColor = Color.Transparent),
+        border = BorderStroke(
+            1.dp,
+            Brush.linearGradient(
+                listOf(
+                    MaterialTheme.colorScheme.primary.copy(alpha = 0.7f),
+                    MaterialTheme.colorScheme.tertiary.copy(alpha = 0.55f)
+                )
+            )
+        ),
         shape = MaterialTheme.shapes.large
     ) {
-        Column(modifier = Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(
+                    Brush.verticalGradient(
+                        listOf(
+                            MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.42f),
+                            MaterialTheme.colorScheme.surface.copy(alpha = 0.96f)
+                        )
+                    )
+                )
+                .padding(16.dp),
+            verticalArrangement = Arrangement.spacedBy(12.dp)
+        ) {
             Row(
                 verticalAlignment = Alignment.CenterVertically,
                 horizontalArrangement = Arrangement.spacedBy(10.dp)
             ) {
                 Box(
                     modifier = Modifier
-                        .size(40.dp)
+                        .size(42.dp)
                         .clip(RoundedCornerShape(12.dp))
-                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.18f)),
+                        .background(
+                            Brush.linearGradient(
+                                listOf(
+                                    MaterialTheme.colorScheme.primary.copy(alpha = 0.30f),
+                                    MaterialTheme.colorScheme.secondary.copy(alpha = 0.22f)
+                                )
+                            )
+                        ),
                     contentAlignment = Alignment.Center
                 ) {
                     Icon(Icons.Default.Sync, contentDescription = "Multi-Device Sync", tint = MaterialTheme.colorScheme.primary)
                 }
                 Column(modifier = Modifier.weight(1f)) {
-                    Text("Multi-Device Sync Space", style = MaterialTheme.typography.titleMedium, color = MaterialTheme.colorScheme.onSurface)
                     Text(
-                        "Run multiple Androids simultaneously — work in 1 and mirror across all",
+                        "Multi-Device Front + Queue Space",
+                        style = MaterialTheme.typography.titleMedium,
+                        fontWeight = FontWeight.Bold,
+                        color = MaterialTheme.colorScheme.onSurface
+                    )
+                    Text(
+                        "1 full device in Front · all others run synced in live rows below (auto-spawns missing random VMs)",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
+                }
+            }
+
+            // Concurrency selector presets + stepper (2..24)
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                Row(
+                    modifier = Modifier
+                        .weight(1f)
+                        .horizontalScroll(rememberScrollState()),
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                ) {
+                    presets.forEach { count ->
+                        val active = selectedCount == count
+                        Surface(
+                            onClick = { selectedCount = count },
+                            shape = RoundedCornerShape(10.dp),
+                            color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                            border = if (active) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                            modifier = Modifier.testTag("multi_count_preset_$count")
+                        ) {
+                            Text(
+                                text = "${count}x",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Exact stepper (- / count / +)
+                Surface(
+                    shape = RoundedCornerShape(12.dp),
+                    color = MaterialTheme.colorScheme.surfaceVariant,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f))
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        IconButton(
+                            onClick = { if (selectedCount > 2) selectedCount-- },
+                            modifier = Modifier.size(36.dp).testTag("multi_count_dec")
+                        ) {
+                            Icon(Icons.Default.Remove, contentDescription = "Decrease devices", modifier = Modifier.size(16.dp))
+                        }
+                        Text(
+                            text = "$selectedCount",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            modifier = Modifier.padding(horizontal = 4.dp)
+                        )
+                        IconButton(
+                            onClick = { if (selectedCount < 24) selectedCount++ },
+                            modifier = Modifier.size(36.dp).testTag("multi_count_inc")
+                        ) {
+                            Icon(Icons.Default.Add, contentDescription = "Increase devices", modifier = Modifier.size(16.dp))
+                        }
+                    }
                 }
             }
 
@@ -353,22 +492,22 @@ private fun MultiDeviceSyncCard(
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
-                    onClick = onLaunch2x,
-                    modifier = Modifier.weight(1f).testTag("launch_2x_sync_btn")
+                    onClick = { onLaunchCount(selectedCount) },
+                    modifier = Modifier
+                        .weight(1.35f)
+                        .height(48.dp)
+                        .testTag("launch_multi_sync_btn")
                 ) {
-                    Icon(Icons.Default.ViewQuilt, contentDescription = null, modifier = Modifier.size(16.dp))
-                    Spacer(Modifier.width(5.dp))
-                    Text("Run 2x Sync", style = MaterialTheme.typography.labelMedium)
-                }
-                OutlinedButton(
-                    onClick = onLaunch3x,
-                    modifier = Modifier.weight(1f).testTag("launch_3x_sync_btn")
-                ) {
-                    Text("Run 3x", style = MaterialTheme.typography.labelMedium)
+                    Icon(Icons.Default.ViewQuilt, contentDescription = null, modifier = Modifier.size(18.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Run $selectedCount Devices", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
                 }
                 OutlinedButton(
                     onClick = onOpenPicker,
-                    modifier = Modifier.weight(1f).testTag("pick_multi_vm_btn")
+                    modifier = Modifier
+                        .weight(0.95f)
+                        .height(48.dp)
+                        .testTag("pick_multi_vm_btn")
                 ) {
                     Text(if (deviceCount > 1) "Pick ($deviceCount)" else "Pick", style = MaterialTheme.typography.labelMedium)
                 }
@@ -632,7 +771,11 @@ private fun VmInstanceCard(
                         modifier = Modifier
                             .size(48.dp)
                             .clip(RoundedCornerShape(14.dp))
-                            .background(accent.copy(alpha = 0.16f)),
+                            .background(
+                                Brush.linearGradient(
+                                    listOf(accent.copy(alpha = 0.28f), accent.copy(alpha = 0.10f))
+                                )
+                            ),
                         contentAlignment = Alignment.Center
                     ) {
                         Icon(
@@ -643,13 +786,31 @@ private fun VmInstanceCard(
                         )
                     }
                     Column {
-                        Text(
-                            text = vm.name,
-                            style = MaterialTheme.typography.titleLarge,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Text(
+                                text = vm.name,
+                                style = MaterialTheme.typography.titleLarge,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f, fill = false)
+                            )
+                            Surface(
+                                shape = RoundedCornerShape(6.dp),
+                                color = accent.copy(alpha = 0.14f)
+                            ) {
+                                Text(
+                                    text = vm.osSkinName,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
+                                )
+                            }
+                        }
                         Text(
                             text = "${androidVer.label} · ${vm.manufacturer} ${vm.deviceModel}",
                             style = MaterialTheme.typography.bodyMedium,
@@ -688,13 +849,30 @@ private fun VmInstanceCard(
 
             // Hardware Specs Row
             Row(
-                modifier = Modifier.fillMaxWidth(),
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 SpecTagChip("${vm.storageQuotaGb} GB Disk", accent)
                 SpecTagChip("${vm.ramGb} GB RAM", MaterialTheme.colorScheme.secondary)
                 SpecTagChip("${vm.cpuCores} vCPU", MaterialTheme.colorScheme.tertiary)
                 SpecTagChip("${vm.dpiScale} DPI", MaterialTheme.colorScheme.onSurfaceVariant)
+            }
+
+            Surface(
+                shape = RoundedCornerShape(10.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Text(
+                    text = "Persona: ${vm.personaFullName} · ${vm.personaEmail} · ${vm.personaCity}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    maxLines = 1,
+                    overflow = TextOverflow.Ellipsis,
+                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                )
             }
 
             // Storage Allocation Bar

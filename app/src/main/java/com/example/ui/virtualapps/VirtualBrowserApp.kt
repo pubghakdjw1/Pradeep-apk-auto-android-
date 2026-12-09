@@ -1,36 +1,37 @@
 package com.example.ui.virtualapps
 
 import android.annotation.SuppressLint
-import android.graphics.Bitmap
-import android.view.MotionEvent
-import android.view.ViewConfiguration
 import android.webkit.CookieManager
-import android.webkit.WebChromeClient
-import android.webkit.WebResourceRequest
 import android.webkit.WebStorage
 import android.webkit.WebView
-import android.webkit.WebViewClient
+import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.Icon
@@ -44,6 +45,7 @@ import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -52,18 +54,21 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.testTag
+import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.db.VirtualDeviceEntity
+import com.example.model.FormFieldCategory
 import com.example.model.MultiSyncCommand
 import com.example.model.ResolutionPreset
+import com.example.model.SyncInputMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
+import com.example.model.VirtualIdentityCatalog
 import kotlinx.coroutines.flow.SharedFlow
 import java.net.URLEncoder
-import kotlin.math.abs
 import kotlin.math.roundToInt
 
 private object BrowserSessionTracker {
@@ -79,15 +84,26 @@ fun VirtualBrowserApp(
     isDark: Boolean,
     onShowMessage: (String) -> Unit,
     isMultiInstance: Boolean = false,
+    initialUrl: String = "https://mydevice.io",
     syncEvents: SharedFlow<MultiSyncCommand>? = null,
     syncAllEnabled: Boolean = false,
-    onEmitSync: (MultiSyncCommand) -> Unit = {}
+    syncInputMode: SyncInputMode = SyncInputMode.SMART_UNIQUE,
+    activeFieldCategory: FormFieldCategory? = null,
+    activeFieldEffectiveUnique: Boolean = true,
+    webViewPool: MultiWebViewPool? = null,
+    onEmitSync: (MultiSyncCommand) -> Unit = {},
+    onToggleSyncInputMode: () -> Unit = {},
+    onToggleActiveFieldUnique: () -> Unit = {},
+    onFieldEvent: (fieldKey: String, selectorHint: String, category: FormFieldCategory, typedValue: String, isInputEvent: Boolean) -> Unit = { _, _, _, _, _ -> },
+    onTriggerSmartFill: () -> Unit = {},
+    onShufflePersona: () -> Unit = {},
+    onPageLoaded: (String) -> Unit = {},
+    onPageError: (String?) -> Unit = {}
 ) {
-    var addressInput by remember(engine) { mutableStateOf("https://mydevice.io") }
-    var currentUrl by remember(engine) { mutableStateOf("https://mydevice.io") }
-    var loadProgress by remember { mutableIntStateOf(100) }
-    var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    var suppressEchoUntilMs by remember { mutableStateOf(0L) }
+    var addressInput by remember(vm.id, engine) { mutableStateOf(initialUrl) }
+    var currentUrl by remember(vm.id, engine) { mutableStateOf(initialUrl) }
+    var loadProgress by remember(vm.id, engine) { mutableIntStateOf(100) }
+    var webViewRef by remember(vm.id, engine) { mutableStateOf<WebView?>(null) }
 
     val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
     val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
@@ -106,13 +122,7 @@ fun VirtualBrowserApp(
     }
     val customHeaders = remember(vm, androidVer, engine) {
         if (!vm.browserSpoofEnabled) emptyMap()
-        else mapOf(
-            "Sec-CH-UA" to "\"${engine.uaBrandName}\";v=\"${engine.majorVersion.substringBefore('.')}\", \"Chromium\";v=\"131\"",
-            "Sec-CH-UA-Mobile" to "?1",
-            "Sec-CH-UA-Platform" to "\"Android\"",
-            "Sec-CH-UA-Platform-Version" to "\"${androidVer.versionNumber}\"",
-            "Sec-CH-UA-Model" to "\"${vm.deviceModelCode}\""
-        )
+        else buildBrowserClientHints(vm, androidVer, engine)
     }
 
     // Isolate cookies/storage when switching VMs in single-VM mode
@@ -123,13 +133,17 @@ fun VirtualBrowserApp(
         BrowserSessionTracker.lastVmId = vm.id
     }
 
-    // Re-apply live UA and reload when VM hardware/brand/version changes
-    val vmSignature = "${vm.id}_${vm.androidVersionApi}_${vm.deviceModelCode}_${vm.manufacturer}_${vm.dpiScale}_${vm.ramGb}_${vm.cpuCores}_${vm.resolutionKey}_${vm.browserSpoofEnabled}"
+    // Only reload standalone WebView if fingerprint signature actually changed after initial mount
+    val vmSignature = vmFingerprintSignature(vm, engine)
+    var lastLoadedSig by remember(vm.id, engine) { mutableStateOf(vmSignature) }
     LaunchedEffect(vmSignature, engine) {
-        val wv = webViewRef ?: return@LaunchedEffect
-        wv.settings.userAgentString = customUserAgent
-        if (currentUrl.startsWith("http")) {
-            wv.loadUrl(currentUrl, customHeaders)
+        if (lastLoadedSig != vmSignature) {
+            lastLoadedSig = vmSignature
+            val wv = webViewRef ?: return@LaunchedEffect
+            wv.settings.userAgentString = customUserAgent
+            if (currentUrl.startsWith("http")) {
+                wv.loadUrl(currentUrl, customHeaders)
+            }
         }
     }
 
@@ -147,6 +161,7 @@ fun VirtualBrowserApp(
         }
         addressInput = resolved
         currentUrl = resolved
+        onPageError(null)
         webViewRef?.settings?.userAgentString = customUserAgent
         webViewRef?.loadUrl(resolved, customHeaders)
         if (emitSync && isMultiInstance && syncAllEnabled) {
@@ -154,30 +169,46 @@ fun VirtualBrowserApp(
         }
     }
 
-    // Receive live sync commands from sibling VMs or Master Sync Bar
-    LaunchedEffect(syncEvents, vm.id, syncAllEnabled) {
+    // Keep synced when background initialUrl changes via Master Bar broadcast
+    LaunchedEffect(initialUrl, vm.id) {
+        if (initialUrl.isNotBlank() && initialUrl != currentUrl) {
+            val existingWebUrl = webViewRef?.url
+            currentUrl = initialUrl
+            addressInput = initialUrl
+            if (existingWebUrl != initialUrl) {
+                webViewRef?.loadUrl(initialUrl, customHeaders)
+            }
+        }
+    }
+
+    // Receive live sync commands for Front Stage WebView
+    LaunchedEffect(syncEvents, vm.id, syncAllEnabled, syncInputMode) {
         val flow = syncEvents ?: return@LaunchedEffect
         flow.collect { cmd ->
+            val wv = webViewRef ?: return@collect
+            if (cmd is MultiSyncCommand.SmartAutoFillForm) {
+                if (cmd.includeFrontVm || cmd.sourceVmId != vm.id) {
+                    wv.evaluateJavascript(BrowserFormScripts.buildSmartAutoFillJs(vm), null)
+                }
+                return@collect
+            }
             if (!syncAllEnabled || cmd.sourceVmId == vm.id) return@collect
             when (cmd) {
                 is MultiSyncCommand.NavigateUrl -> navigateTo(cmd.url, emitSync = false)
-                is MultiSyncCommand.BrowserBack -> {
-                    if (webViewRef?.canGoBack() == true) webViewRef?.goBack()
-                }
-                is MultiSyncCommand.BrowserReload -> webViewRef?.reload()
+                is MultiSyncCommand.BrowserBack -> if (wv.canGoBack()) wv.goBack()
+                is MultiSyncCommand.BrowserReload -> wv.reload()
                 is MultiSyncCommand.BrowserWipe -> {
-                    wipeBrowserSession(webViewRef)
-                    webViewRef?.loadUrl(currentUrl, customHeaders)
+                    wipeBrowserSession(wv)
+                    wv.loadUrl(currentUrl, customHeaders)
                 }
                 is MultiSyncCommand.BrowserScroll -> {
-                    suppressEchoUntilMs = System.currentTimeMillis() + 350L
-                    webViewRef?.evaluateJavascript(
+                    webViewPool?.markScrollSuppressed(vm.id, System.currentTimeMillis() + 350L)
+                    wv.evaluateJavascript(
                         "window.scrollTo({ top: Math.max(0, (document.documentElement.scrollHeight - window.innerHeight) * ${cmd.fractionY}), behavior: 'auto' });",
                         null
                     )
                 }
                 is MultiSyncCommand.BrowserTap -> {
-                    suppressEchoUntilMs = System.currentTimeMillis() + 250L
                     val js = """
                         (function() {
                             var x = ${cmd.normX} * window.innerWidth;
@@ -189,8 +220,23 @@ fun VirtualBrowserApp(
                             }
                         })();
                     """.trimIndent()
-                    webViewRef?.evaluateJavascript(js, null)
+                    wv.evaluateJavascript(js, null)
                 }
+                is MultiSyncCommand.SmartInputSync -> {
+                    val resolvedVal = VirtualIdentityCatalog.resolveSyncedInputValue(
+                        targetVm = vm,
+                        sourceVmId = cmd.sourceVmId,
+                        category = cmd.category,
+                        rawTypedValue = cmd.rawValue,
+                        syncMode = syncInputMode,
+                        perFieldUniqueOverride = cmd.overrideUnique
+                    )
+                    wv.evaluateJavascript(
+                        BrowserFormScripts.buildApplySyncedInputJs(cmd.selectorHint, cmd.category, resolvedVal),
+                        null
+                    )
+                }
+                else -> {}
             }
         }
     }
@@ -234,6 +280,7 @@ fun VirtualBrowserApp(
                     )
                 }
 
+                // URL Navigation Bar
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -303,16 +350,95 @@ fun VirtualBrowserApp(
                     }
                 }
 
+                // Smart Auto-Fill, Persona Preview & Unique Sync Mode Strip
                 Row(
                     modifier = Modifier
                         .fillMaxWidth()
                         .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                    horizontalArrangement = Arrangement.spacedBy(6.dp),
+                    verticalAlignment = Alignment.CenterVertically
                 ) {
+                    Surface(
+                        onClick = {
+                            if (isMultiInstance) {
+                                onTriggerSmartFill()
+                            } else {
+                                webViewRef?.evaluateJavascript(BrowserFormScripts.buildSmartAutoFillJs(vm), null)
+                                onShowMessage("Auto-filled ${vm.personaFullName} (${vm.personaEmail})")
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF10B981).copy(alpha = 0.22f),
+                        border = BorderStroke(1.dp, Color(0xFF34D399)),
+                        modifier = Modifier.testTag("smart_autofill_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.AutoFixHigh, contentDescription = "Smart Fill Form", tint = Color(0xFF34D399), modifier = Modifier.size(14.dp))
+                            Text(
+                                text = if (isMultiInstance && syncAllEnabled) "Smart Fill All" else "Smart Fill",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF34D399)
+                            )
+                        }
+                    }
+
+                    if (isMultiInstance && syncAllEnabled) {
+                        val isSmart = syncInputMode == SyncInputMode.SMART_UNIQUE
+                        val pillColor = if (isSmart) Color(0xFF22D3EE) else Color(0xFFFBBF24)
+                        Surface(
+                            onClick = onToggleSyncInputMode,
+                            shape = RoundedCornerShape(10.dp),
+                            color = pillColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, pillColor),
+                            modifier = Modifier.testTag("browser_sync_mode_pill")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 9.dp, vertical = 5.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                Icon(Icons.Default.Sync, contentDescription = "Input Sync Mode", tint = pillColor, modifier = Modifier.size(13.dp))
+                                Text(
+                                    text = syncInputMode.label,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = pillColor
+                                )
+                            }
+                        }
+                    }
+
+                    Surface(
+                        onClick = onShufflePersona,
+                        shape = RoundedCornerShape(10.dp),
+                        color = accent.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                        modifier = Modifier.testTag("browser_persona_chip")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.Person, contentDescription = null, tint = accent, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = "${vm.personaFirstName} · ${vm.personaEmail.substringBefore('@')}",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = textColor,
+                                maxLines = 1
+                            )
+                            Icon(Icons.Default.Shuffle, contentDescription = "Shuffle Persona", tint = accent, modifier = Modifier.size(12.dp))
+                        }
+                    }
+
                     listOf(
                         "MyDevice.io" to "https://mydevice.io",
                         "DeviceInfo" to "https://www.deviceinfo.me",
-                        "WhatIsMyBrowser" to "https://www.whatismybrowser.com",
                         "Search" to "https://duckduckgo.com",
                         "BrowserLeaks" to "https://browserleaks.com/javascript"
                     ).forEach { (label, url) ->
@@ -320,6 +446,54 @@ fun VirtualBrowserApp(
                             onClick = { navigateTo(url) },
                             label = { Text(label, style = MaterialTheme.typography.labelSmall) }
                         )
+                    }
+                }
+
+                // Live Sync Intent Banner (shows exact anti-duplicate status for the focused input field)
+                if (isMultiInstance && syncAllEnabled && activeFieldCategory != null) {
+                    val intentColor = if (activeFieldEffectiveUnique) Color(0xFF34D399) else Color(0xFFFBBF24)
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = intentColor.copy(alpha = 0.14f),
+                        border = BorderStroke(1.dp, intentColor.copy(alpha = 0.65f)),
+                        modifier = Modifier.fillMaxWidth().testTag("live_sync_intent_banner")
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(horizontal = 10.dp, vertical = 5.dp),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text(
+                                text = if (activeFieldEffectiveUnique) {
+                                    "${activeFieldCategory.label}: Sending UNIQUE value per device"
+                                } else {
+                                    "${activeFieldCategory.label}: Copying EXACT SAME to all"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = intentColor,
+                                fontWeight = FontWeight.Medium,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Spacer(Modifier.width(6.dp))
+                            Surface(
+                                onClick = onToggleActiveFieldUnique,
+                                shape = RoundedCornerShape(8.dp),
+                                color = intentColor.copy(alpha = 0.25f),
+                                modifier = Modifier.testTag("toggle_field_unique_btn")
+                            ) {
+                                Text(
+                                    text = if (activeFieldEffectiveUnique) "Make Same" else "Make Unique",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.Bold,
+                                    color = intentColor,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -334,92 +508,58 @@ fun VirtualBrowserApp(
         }
 
         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-            AndroidView(
-                modifier = Modifier.fillMaxSize(),
-                factory = { context ->
-                    val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
-                    var downX = 0f
-                    var downY = 0f
-                    var downTime = 0L
-                    var lastScrollEmitMs = 0L
-
-                    WebView(context).apply {
-                        settings.javaScriptEnabled = true
-                        settings.domStorageEnabled = true
-                        settings.allowFileAccess = false
-                        settings.allowContentAccess = false
-                        settings.userAgentString = customUserAgent
-                        setOnTouchListener { v, event ->
-                            if (isMultiInstance && syncAllEnabled && v.width > 0 && v.height > 0) {
-                                when (event.actionMasked) {
-                                    MotionEvent.ACTION_DOWN -> {
-                                        downX = event.x
-                                        downY = event.y
-                                        downTime = System.currentTimeMillis()
-                                    }
-                                    MotionEvent.ACTION_UP -> {
-                                        val dt = System.currentTimeMillis() - downTime
-                                        if (dt in 10..280 &&
-                                            abs(event.x - downX) < touchSlop &&
-                                            abs(event.y - downY) < touchSlop
-                                        ) {
-                                            val nx = (event.x / v.width.toFloat()).coerceIn(0f, 1f)
-                                            val ny = (event.y / v.height.toFloat()).coerceIn(0f, 1f)
-                                            onEmitSync(MultiSyncCommand.BrowserTap(vm.id, nx, ny))
-                                        }
-                                    }
-                                }
-                            }
-                            false
-                        }
-                        setOnScrollChangeListener { v, _, scrollY, _, _ ->
-                            val now = System.currentTimeMillis()
-                            if (isMultiInstance && syncAllEnabled &&
-                                now > suppressEchoUntilMs &&
-                                now - lastScrollEmitMs > 120L &&
-                                v is WebView && v.height > 0
-                            ) {
-                                val maxScroll = ((v.contentHeight * v.scale) - v.height).coerceAtLeast(1f)
-                                val frac = (scrollY.toFloat() / maxScroll).coerceIn(0f, 1f)
-                                lastScrollEmitMs = now
-                                onEmitSync(MultiSyncCommand.BrowserScroll(vm.id, frac))
-                            }
-                        }
-                        webViewClient = object : WebViewClient() {
-                            override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
-                                val next = request?.url?.toString() ?: return false
-                                return !(next.startsWith("https://") || next.startsWith("http://"))
-                            }
-
-                            override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
-                                if (spoofScript.isNotEmpty()) {
-                                    view?.evaluateJavascript(spoofScript, null)
-                                }
-                            }
-
-                            override fun onPageFinished(view: WebView?, url: String?) {
-                                if (spoofScript.isNotEmpty()) {
-                                    view?.evaluateJavascript(spoofScript, null)
-                                }
-                                if (!url.isNullOrBlank()) {
+            key(vm.id, engine) {
+                AndroidView(
+                    modifier = Modifier.fillMaxSize(),
+                    factory = { context ->
+                        val wv = if (webViewPool != null) {
+                            webViewPool.acquire(
+                                context = context,
+                                vm = vm,
+                                engine = engine,
+                                initialUrl = currentUrl,
+                                isSyncSource = isMultiInstance,
+                                syncAllEnabled = syncAllEnabled,
+                                onEmitSync = onEmitSync,
+                                onPageLoaded = { url ->
                                     currentUrl = url
                                     addressInput = url
+                                    onPageLoaded(url)
+                                },
+                                onPageError = onPageError,
+                                onProgressChanged = { loadProgress = it },
+                                onFieldEvent = onFieldEvent
+                            )
+                        } else {
+                            val cb = WebViewSlotCallbacks().apply {
+                                this.vm = vm
+                                this.engine = engine
+                                this.customUserAgent = customUserAgent
+                                this.spoofScript = spoofScript
+                                this.customHeaders = customHeaders
+                                this.isSyncSource = isMultiInstance
+                                this.syncAllEnabled = syncAllEnabled
+                                this.onEmitSync = onEmitSync
+                                this.onPageLoaded = { url ->
+                                    currentUrl = url
+                                    addressInput = url
+                                    onPageLoaded(url)
                                 }
+                                this.onPageError = onPageError
+                                this.onProgressChanged = { loadProgress = it }
+                                this.onFieldEvent = onFieldEvent
                             }
+                            createConfiguredWebView(context, cb, currentUrl)
                         }
-                        webChromeClient = object : WebChromeClient() {
-                            override fun onProgressChanged(view: WebView?, newProgress: Int) {
-                                loadProgress = newProgress
-                                if (newProgress in 10..40 && spoofScript.isNotEmpty()) {
-                                    view?.evaluateJavascript(spoofScript, null)
-                                }
-                            }
+                        wv.url?.takeIf { it.isNotBlank() }?.let { loaded ->
+                            currentUrl = loaded
+                            addressInput = loaded
                         }
-                        loadUrl(currentUrl, customHeaders)
-                        webViewRef = this
+                        webViewRef = wv
+                        wv
                     }
-                }
-            )
+                )
+            }
         }
     }
 }
@@ -452,7 +592,7 @@ fun buildUserAgent(
     }
 }
 
-private fun buildFingerprintShimJs(
+internal fun buildFingerprintShimJs(
     vm: VirtualDeviceEntity,
     ver: VirtualAndroidVersion,
     res: ResolutionPreset,

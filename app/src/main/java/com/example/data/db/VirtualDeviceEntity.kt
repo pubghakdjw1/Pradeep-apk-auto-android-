@@ -52,6 +52,20 @@ data class VirtualDeviceEntity(
     val browserSpoofEnabled: Boolean = true,
     val smoothnessModeKey: String = "AUTO",
     val installedPackagesCsv: String = VirtualAppCatalog.defaultInstalledPackagesCsv,
+    // Pre-default editable Identity & Auto-Fill Persona
+    val personaFirstName: String = "Aarav",
+    val personaLastName: String = "Sharma",
+    val personaUsername: String = "aarav_sharma91",
+    val personaEmail: String = "aarav.sharma91@gmail.com",
+    val personaPhone: String = "9876543210",
+    val personaAddress: String = "42, MG Road, Indiranagar",
+    val personaCity: String = "Bengaluru",
+    val personaState: String = "Karnataka",
+    val personaPinCode: String = "560038",
+    val personaCountry: String = "India",
+    val personaDob: String = "1999-06-14",
+    val personaGender: String = "Male",
+    val personaPassword: String = "Aar#8421!",
     val lastBootedAt: Long = 0L,
     val createdAt: Long = System.currentTimeMillis()
 ) {
@@ -60,4 +74,7 @@ data class VirtualDeviceEntity(
 
     val totalQuotaMb: Long
         get() = storageQuotaGb.toLong() * 1024L
+
+    val personaFullName: String
+        get() = "$personaFirstName $personaLastName".trim()
 }

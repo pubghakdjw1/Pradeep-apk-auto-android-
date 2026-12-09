@@ -114,15 +114,18 @@ import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
 import com.example.model.AccentPaletteOption
+import com.example.model.FormFieldCategory
 import com.example.model.IconShapeOption
 import com.example.model.MultiSyncCommand
 import com.example.model.NavStyleOption
+import com.example.model.SyncInputMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualAppSpec
 import com.example.model.VirtualBrowserEngine
 import com.example.model.WallpaperOption
+import com.example.ui.virtualapps.MultiWebViewPool
 import com.example.ui.virtualapps.VirtualBrowserApp
 import com.example.ui.virtualapps.VirtualCalculatorApp
 import com.example.ui.virtualapps.VirtualClockApp
@@ -177,7 +180,8 @@ fun VirtualOsShellScreen(
     onOpenCustomizer: () -> Unit,
     onReboot: () -> Unit,
     onPowerOff: () -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onShufflePersona: () -> Unit = {}
 ) {
     var showPowerDialog by remember { mutableStateOf(false) }
 
@@ -292,7 +296,8 @@ fun VirtualOsShellScreen(
                                     onLaunchApp = onLaunchApp,
                                     onRunTerminalCommand = onRunTerminalCommand,
                                     onOpenCustomizer = onOpenCustomizer,
-                                    onShowMessage = onShowMessage
+                                    onShowMessage = onShowMessage,
+                                    onShufflePersona = onShufflePersona
                                 )
                             }
 
@@ -952,7 +957,18 @@ internal fun VirtualAppHost(
     isMultiInstance: Boolean = false,
     syncEvents: SharedFlow<MultiSyncCommand>? = null,
     syncAllEnabled: Boolean = false,
-    onEmitSync: (MultiSyncCommand) -> Unit = {}
+    syncInputMode: SyncInputMode = SyncInputMode.SMART_UNIQUE,
+    activeFieldCategory: FormFieldCategory? = null,
+    activeFieldEffectiveUnique: Boolean = true,
+    webViewPool: MultiWebViewPool? = null,
+    onEmitSync: (MultiSyncCommand) -> Unit = {},
+    onToggleSyncInputMode: () -> Unit = {},
+    onToggleActiveFieldUnique: () -> Unit = {},
+    onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onTriggerSmartFill: () -> Unit = {},
+    onShufflePersona: () -> Unit = {},
+    onBrowserLoaded: (String) -> Unit = {},
+    onBrowserError: (String?) -> Unit = {}
 ) {
     when (appId) {
         VirtualAppId.FILES -> VirtualFilesApp(
@@ -977,10 +993,40 @@ internal fun VirtualAppHost(
             onClearCache = onClearCache,
             onOpenFullCustomizer = onOpenCustomizer
         )
-        VirtualAppId.BROWSER_CHROME -> VirtualBrowserApp(vm, VirtualBrowserEngine.CHROME, accent, vm.forceDarkMode, onShowMessage, isMultiInstance, syncEvents, syncAllEnabled, onEmitSync)
-        VirtualAppId.BROWSER_SAMSUNG -> VirtualBrowserApp(vm, VirtualBrowserEngine.SAMSUNG, accent, vm.forceDarkMode, onShowMessage, isMultiInstance, syncEvents, syncAllEnabled, onEmitSync)
-        VirtualAppId.BROWSER_FIREFOX -> VirtualBrowserApp(vm, VirtualBrowserEngine.FIREFOX, accent, vm.forceDarkMode, onShowMessage, isMultiInstance, syncEvents, syncAllEnabled, onEmitSync)
-        VirtualAppId.BROWSER_BRAVE -> VirtualBrowserApp(vm, VirtualBrowserEngine.BRAVE, accent, vm.forceDarkMode, onShowMessage, isMultiInstance, syncEvents, syncAllEnabled, onEmitSync)
+        VirtualAppId.BROWSER_CHROME,
+        VirtualAppId.BROWSER_SAMSUNG,
+        VirtualAppId.BROWSER_FIREFOX,
+        VirtualAppId.BROWSER_BRAVE -> {
+            val engine = when (appId) {
+                VirtualAppId.BROWSER_SAMSUNG -> VirtualBrowserEngine.SAMSUNG
+                VirtualAppId.BROWSER_FIREFOX -> VirtualBrowserEngine.FIREFOX
+                VirtualAppId.BROWSER_BRAVE -> VirtualBrowserEngine.BRAVE
+                else -> VirtualBrowserEngine.CHROME
+            }
+            VirtualBrowserApp(
+                vm = vm,
+                engine = engine,
+                accent = accent,
+                isDark = vm.forceDarkMode,
+                onShowMessage = onShowMessage,
+                isMultiInstance = isMultiInstance,
+                initialUrl = runtime.browserUrl,
+                syncEvents = syncEvents,
+                syncAllEnabled = syncAllEnabled,
+                syncInputMode = syncInputMode,
+                activeFieldCategory = activeFieldCategory,
+                activeFieldEffectiveUnique = activeFieldEffectiveUnique,
+                webViewPool = webViewPool,
+                onEmitSync = onEmitSync,
+                onToggleSyncInputMode = onToggleSyncInputMode,
+                onToggleActiveFieldUnique = onToggleActiveFieldUnique,
+                onFieldEvent = onFieldEvent,
+                onTriggerSmartFill = onTriggerSmartFill,
+                onShufflePersona = onShufflePersona,
+                onPageLoaded = onBrowserLoaded,
+                onPageError = onBrowserError
+            )
+        }
         VirtualAppId.TERMINAL -> VirtualTerminalApp(
             lines = runtime.terminalLines,
             workingDir = runtime.terminalWorkingDir,

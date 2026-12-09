@@ -72,6 +72,7 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                 onCloneVm = viewModel::cloneVm,
                                 onDeleteVm = viewModel::deleteVm,
                                 onCreateVm = viewModel::createNewVm,
+                                onCreateRandomVm = { viewModel.createRandomVm(openCustomizerAfter = false) },
                                 onToggleHostDark = viewModel::setHostDarkTheme,
                                 onToggleFastBoot = viewModel::setFastBootEnabled,
                                 onToggleAutoBoot = viewModel::setAutoBootLastVm
@@ -86,7 +87,8 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onUpdateVm = viewModel::updateVm,
                                     onClearCache = viewModel::clearVmCache,
                                     onBootVm = viewModel::bootVm,
-                                    onBack = viewModel::backToHypervisor
+                                    onBack = viewModel::backToHypervisor,
+                                    onShufflePersona = { viewModel.shuffleVmPersona(vm.id) }
                                 )
                             }
                         }
@@ -127,7 +129,8 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onOpenCustomizer = { viewModel.openCustomizer(vm.id) },
                                     onReboot = viewModel::rebootCurrentVm,
                                     onPowerOff = viewModel::backToHypervisor,
-                                    onShowMessage = viewModel::showSnackbar
+                                    onShowMessage = viewModel::showSnackbar,
+                                    onShufflePersona = { viewModel.shuffleVmPersona(vm.id) }
                                 )
                             }
                         }
@@ -139,11 +142,21 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                 onEmitBrowserSync = viewModel::emitBrowserSync,
                                 onBroadcastUrl = viewModel::multiBroadcastUrl,
                                 onToggleSyncAll = viewModel::toggleSyncAll,
-                                onSetFocusedVm = viewModel::setFocusedMultiVm,
+                                onToggleSyncInputMode = viewModel::toggleSyncInputMode,
+                                onToggleActiveFieldUnique = viewModel::toggleActiveFieldUniqueOverride,
+                                onReportFieldEvent = viewModel::reportActiveBrowserField,
+                                onTriggerSmartAutoFill = viewModel::triggerSmartAutoFillAll,
+                                onShufflePersona = viewModel::shuffleVmPersona,
+                                onSelectFrontVm = viewModel::setFocusedMultiVm,
+                                onTogglePauseVm = viewModel::togglePauseMultiVm,
+                                onRetryErrors = viewModel::retryErroredVms,
+                                onSpawnRandomVm = viewModel::spawnAndAddRandomVmToMultiSession,
                                 onAddVm = viewModel::addVmToMultiSession,
                                 onRemoveVm = viewModel::removeVmFromMultiSession,
                                 onRebootAll = viewModel::rebootAllMultiVms,
                                 onPowerOffAll = viewModel::backToHypervisor,
+                                onReportBrowserLoaded = viewModel::reportVmBrowserLoaded,
+                                onReportBrowserError = viewModel::reportVmBrowserError,
                                 onUpdateVm = viewModel::multiUpdateVm,
                                 onClearCache = viewModel::multiClearCache,
                                 onLaunchApp = viewModel::multiLaunchApp,

@@ -381,4 +381,20 @@ sealed interface MultiSyncCommand {
         val normY: Float,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
+
+    data class SmartInputSync(
+        override val sourceVmId: Long,
+        val fieldKey: String,
+        val selectorHint: String,
+        val category: FormFieldCategory,
+        val rawValue: String,
+        val overrideUnique: Boolean? = null,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class SmartAutoFillForm(
+        override val sourceVmId: Long,
+        val includeFrontVm: Boolean = true,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
 }

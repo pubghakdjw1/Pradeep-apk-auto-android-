@@ -4,17 +4,22 @@ import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.DeviceBrandCatalog
+import com.example.model.FormFieldCategory
 import com.example.model.MultiSyncCommand
 import com.example.model.ResolutionPreset
 import com.example.model.SmoothnessMode
+import com.example.model.SyncInputMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualBrowserEngine
+import com.example.model.VirtualIdentityCatalog
 import com.example.ui.virtualapps.buildUserAgent
 import com.example.viewmodel.MultiSessionState
 import com.example.viewmodel.RuntimeOsState
+import com.example.viewmodel.WorkerStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -113,5 +118,133 @@ class ExampleUnitTest {
         val cmd = MultiSyncCommand.NavigateUrl(sourceVmId = 1L, url = "https://mydevice.io")
         assertEquals(1L, cmd.sourceVmId)
         assertEquals("https://mydevice.io", cmd.url)
+    }
+
+    @Test
+    fun `multi device worker queue supports 8 plus concurrent vms with paused and error status`() {
+        val ids = (1L..10L).toList()
+        val runtimes = ids.associateWith { id ->
+            when (id) {
+                4L -> RuntimeOsState(
+                    selectedVmId = id,
+                    workerStatus = WorkerStatus.PAUSED,
+                    workerActivity = "Paused by user",
+                    browserUrl = "https://mydevice.io"
+                )
+                7L -> RuntimeOsState(
+                    selectedVmId = id,
+                    workerStatus = WorkerStatus.ERROR,
+                    workerActivity = "Error: ERR_TIMED_OUT",
+                    workerError = "ERR_TIMED_OUT",
+                    browserUrl = "https://mydevice.io"
+                )
+                else -> RuntimeOsState(
+                    selectedVmId = id,
+                    workerStatus = WorkerStatus.WORKING,
+                    workerActivity = "Loaded https://mydevice.io",
+                    browserUrl = "https://mydevice.io"
+                )
+            }
+        }
+        val session = MultiSessionState(
+            runningVmIds = ids,
+            runtimes = runtimes,
+            syncAllEnabled = true,
+            focusedVmId = 1L,
+            masterVmId = 1L
+        )
+        assertEquals(10, session.runningVmIds.size)
+        assertEquals(1L, session.focusedVmId)
+        assertEquals(WorkerStatus.PAUSED, session.runtimes[4L]?.workerStatus)
+        assertEquals(WorkerStatus.ERROR, session.runtimes[7L]?.workerStatus)
+        assertEquals("ERR_TIMED_OUT", session.runtimes[7L]?.workerError)
+        assertEquals("https://mydevice.io", session.runtimes[10L]?.browserUrl)
+    }
+
+    @Test
+    fun `unique persona generator creates distinct emails and phones across 12 devices`() {
+        val personas = (1..12).map { idx ->
+            VirtualIdentityCatalog.generateUniquePersona(seedOffset = idx * 3)
+        }
+        val uniqueEmails = personas.map { it.email }.toSet()
+        val uniquePhones = personas.map { it.phone }.toSet()
+        val uniqueUsernames = personas.map { it.username }.toSet()
+
+        assertEquals(12, uniqueEmails.size)
+        assertEquals(12, uniquePhones.size)
+        assertEquals(12, uniqueUsernames.size)
+        assertTrue(personas.all { it.firstName.isNotBlank() && it.lastName.isNotBlank() && it.pinCode.length == 6 })
+    }
+
+    @Test
+    fun `smart unique sync sends unique persona identity per vm while mirroring password and otp`() {
+        val vm1 = VirtualDeviceEntity(
+            id = 1L,
+            name = "VM 1",
+            personaFirstName = "Ram",
+            personaLastName = "Sharma",
+            personaEmail = "ram.sharma101@gmail.com",
+            personaPhone = "9811111111",
+            personaPassword = "Pass@101!"
+        )
+        val vm2 = VirtualDeviceEntity(
+            id = 2L,
+            name = "VM 2",
+            personaFirstName = "Priya",
+            personaLastName = "Patel",
+            personaEmail = "priya.patel202@gmail.com",
+            personaPhone = "9722222222",
+            personaPassword = "Pass@202!"
+        )
+
+        // Smart Unique mode: personal fields get target VM's persona; password/OTP copy identically
+        val vm2Email = VirtualIdentityCatalog.resolveSyncedInputValue(
+            targetVm = vm2,
+            sourceVmId = 1L,
+            category = FormFieldCategory.EMAIL,
+            rawTypedValue = "ram.sharma101@gmail.com",
+            syncMode = SyncInputMode.SMART_UNIQUE
+        )
+        assertEquals("priya.patel202@gmail.com", vm2Email)
+
+        val vm2First = VirtualIdentityCatalog.resolveSyncedInputValue(
+            targetVm = vm2,
+            sourceVmId = 1L,
+            category = FormFieldCategory.FIRST_NAME,
+            rawTypedValue = "Ram",
+            syncMode = SyncInputMode.SMART_UNIQUE
+        )
+        assertEquals("Priya", vm2First)
+
+        val vm2Password = VirtualIdentityCatalog.resolveSyncedInputValue(
+            targetVm = vm2,
+            sourceVmId = 1L,
+            category = FormFieldCategory.PASSWORD,
+            rawTypedValue = "SecretPass#99",
+            syncMode = SyncInputMode.SMART_UNIQUE
+        )
+        assertEquals("SecretPass#99", vm2Password)
+
+        // Exact Same mode: mirrors raw value to all VMs
+        val vm2ExactEmail = VirtualIdentityCatalog.resolveSyncedInputValue(
+            targetVm = vm2,
+            sourceVmId = 1L,
+            category = FormFieldCategory.EMAIL,
+            rawTypedValue = "shared@company.com",
+            syncMode = SyncInputMode.EXACT_SAME
+        )
+        assertEquals("shared@company.com", vm2ExactEmail)
+
+        // Per-field override forces unique or same regardless of global mode
+        val vm2ForcedUniqueInExactMode = VirtualIdentityCatalog.resolveSyncedInputValue(
+            targetVm = vm2,
+            sourceVmId = 1L,
+            category = FormFieldCategory.EMAIL,
+            rawTypedValue = "ram.sharma101@gmail.com",
+            syncMode = SyncInputMode.EXACT_SAME,
+            perFieldUniqueOverride = true
+        )
+        assertNotEquals("ram.sharma101@gmail.com", vm2ForcedUniqueInExactMode)
+        assertEquals("priya.patel202@gmail.com", vm2ForcedUniqueInExactMode)
     }
 }

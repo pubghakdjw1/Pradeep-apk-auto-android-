@@ -9,14 +9,20 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.db.VirtualDao
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
+import com.example.model.AccentPaletteOption
+import com.example.model.DeviceBrandCatalog
+import com.example.model.ResolutionPreset
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
+import com.example.model.VirtualIdentityCatalog
 import com.example.model.VmPresetTemplate
+import com.example.model.WallpaperOption
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.map
 import java.io.File
 import kotlin.math.max
+import kotlin.random.Random
 
 private val Context.hostPrefsDataStore by preferencesDataStore(name = "droidspace_host_prefs")
 
@@ -104,6 +110,7 @@ class VirtualEnvironmentRepository(
     ): Long {
         val storageGb = customStorageGb ?: template.storageGb
         val version = VirtualAndroidVersion.fromApi(customAndroidApi ?: template.androidApi)
+        val persona = VirtualIdentityCatalog.generateUniquePersona()
         val vm = VirtualDeviceEntity(
             name = customName?.takeIf { it.isNotBlank() } ?: template.title,
             androidVersionApi = version.apiLevel,
@@ -126,7 +133,20 @@ class VirtualEnvironmentRepository(
             dpiScale = template.dpi,
             wallpaperKey = template.wallpaperKey,
             accentColorKey = template.accentKey,
-            virtualRootEnabled = template.rootEnabled
+            virtualRootEnabled = template.rootEnabled,
+            personaFirstName = persona.firstName,
+            personaLastName = persona.lastName,
+            personaUsername = persona.username,
+            personaEmail = persona.email,
+            personaPhone = persona.phone,
+            personaAddress = persona.streetAddress,
+            personaCity = persona.city,
+            personaState = persona.state,
+            personaPinCode = persona.pinCode,
+            personaCountry = persona.country,
+            personaDob = persona.dob,
+            personaGender = persona.gender,
+            personaPassword = persona.defaultPassword
         )
         val newId = dao.insertDevice(vm)
         seedDefaultVirtualFilesystem(newId, vm)
@@ -134,10 +154,88 @@ class VirtualEnvironmentRepository(
         return newId
     }
 
+    suspend fun createRandomVm(customName: String? = null): VirtualDeviceEntity {
+        val brandPreset = DeviceBrandCatalog.brands.random()
+        val (modelName, modelCode) = brandPreset.models.random()
+        val version = VirtualAndroidVersion.entries.random()
+        val storageGb = listOf(16, 32, 64, 128, 256).random()
+        val ramGb = listOf(2, 4, 6, 8, 12, 16).random()
+        val cpuCores = listOf(4, 6, 8).random()
+        val resolution = listOf(
+            ResolutionPreset.HD_720,
+            ResolutionPreset.FHD_1080,
+            ResolutionPreset.QHD_1440
+        ).random()
+        val dpi = listOf(320, 400, 440, 480).random()
+        val accent = AccentPaletteOption.entries.random()
+        val wallpaper = listOf(
+            WallpaperOption.CYBER_AURORA,
+            WallpaperOption.MINIMAL_GRID,
+            WallpaperOption.NEON_CIRCUIT
+        ).random()
+        val persona = VirtualIdentityCatalog.generateUniquePersona()
+
+        val vm = VirtualDeviceEntity(
+            name = customName?.takeIf { it.isNotBlank() } ?: "$modelName (${version.label})",
+            androidVersionApi = version.apiLevel,
+            deviceModel = modelName,
+            deviceModelCode = modelCode,
+            manufacturer = brandPreset.brand,
+            osSkinName = brandPreset.osSkin,
+            socChipset = brandPreset.socChipset,
+            gpuVendor = brandPreset.gpuVendor,
+            gpuRenderer = brandPreset.gpuRenderer,
+            buildNumber = "${version.buildPrefix}.${Random.nextInt(10, 99)}.001",
+            storageQuotaGb = storageGb,
+            systemPartitionMb = (storageGb * 1024 * 0.14).toInt().coerceAtLeast(1536),
+            appsPartitionMb = (storageGb * 1024 * 0.30).toInt().coerceAtLeast(2048),
+            mediaPartitionMb = (storageGb * 1024 * 0.48).toInt().coerceAtLeast(2048),
+            cachePartitionMb = (storageGb * 1024 * 0.08).toInt().coerceAtLeast(512),
+            ramGb = ramGb,
+            cpuCores = cpuCores,
+            resolutionKey = resolution.key,
+            dpiScale = dpi,
+            wallpaperKey = wallpaper.key,
+            accentColorKey = accent.key,
+            virtualRootEnabled = Random.nextBoolean(),
+            personaFirstName = persona.firstName,
+            personaLastName = persona.lastName,
+            personaUsername = persona.username,
+            personaEmail = persona.email,
+            personaPhone = persona.phone,
+            personaAddress = persona.streetAddress,
+            personaCity = persona.city,
+            personaState = persona.state,
+            personaPinCode = persona.pinCode,
+            personaCountry = persona.country,
+            personaDob = persona.dob,
+            personaGender = persona.gender,
+            personaPassword = persona.defaultPassword
+        )
+        val newId = dao.insertDevice(vm)
+        seedDefaultVirtualFilesystem(newId, vm)
+        ensureSandboxDir(newId)
+        return vm.copy(id = newId)
+    }
+
     suspend fun cloneVm(source: VirtualDeviceEntity): Long {
+        val freshPersona = VirtualIdentityCatalog.generateUniquePersona()
         val cloned = source.copy(
             id = 0,
             name = "${source.name} Clone",
+            personaFirstName = freshPersona.firstName,
+            personaLastName = freshPersona.lastName,
+            personaUsername = freshPersona.username,
+            personaEmail = freshPersona.email,
+            personaPhone = freshPersona.phone,
+            personaAddress = freshPersona.streetAddress,
+            personaCity = freshPersona.city,
+            personaState = freshPersona.state,
+            personaPinCode = freshPersona.pinCode,
+            personaCountry = freshPersona.country,
+            personaDob = freshPersona.dob,
+            personaGender = freshPersona.gender,
+            personaPassword = freshPersona.defaultPassword,
             createdAt = System.currentTimeMillis(),
             lastBootedAt = 0L
         )

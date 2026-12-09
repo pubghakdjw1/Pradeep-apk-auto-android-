@@ -12,11 +12,14 @@ import com.example.data.db.DroidSpaceDatabase
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
 import com.example.model.CpuProfile
+import com.example.model.FormFieldCategory
 import com.example.model.MultiSyncCommand
 import com.example.model.SmoothnessMode
+import com.example.model.SyncInputMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
+import com.example.model.VirtualIdentityCatalog
 import com.example.model.VmPresetTemplate
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
@@ -45,6 +48,8 @@ sealed interface AppScreenRoute {
 }
 
 enum class BootPhase { OFF, BOOTING, RUNNING }
+
+enum class WorkerStatus { WORKING, IDLE, PAUSED, ERROR }
 
 data class TerminalLine(
     val text: String,
@@ -77,6 +82,10 @@ data class RuntimeOsState(
     val liveCpuLoadPercent: Int = 18,
     val liveRamUsedMb: Int = 1420,
     val liveFps: Int = 60,
+    val browserUrl: String = "https://mydevice.io",
+    val workerStatus: WorkerStatus = WorkerStatus.IDLE,
+    val workerActivity: String = "Ready",
+    val workerError: String? = null,
     val snackbarMessage: String? = null
 )
 
@@ -90,9 +99,23 @@ data class MultiSessionState(
     val runningVmIds: List<Long> = emptyList(),
     val runtimes: Map<Long, RuntimeOsState> = emptyMap(),
     val syncAllEnabled: Boolean = true,
+    val syncInputMode: SyncInputMode = SyncInputMode.SMART_UNIQUE,
+    val activeFieldKey: String? = null,
+    val activeFieldSelector: String? = null,
+    val activeFieldCategory: FormFieldCategory? = null,
+    val activeFieldLastValue: String = "",
+    val fieldUniqueOverrides: Map<String, Boolean> = emptyMap(),
     val focusedVmId: Long? = null,
     val masterVmId: Long? = null
-)
+) {
+    fun isFieldUniqueEffective(category: FormFieldCategory?, fieldKey: String?): Boolean {
+        if (fieldKey != null && fieldUniqueOverrides.containsKey(fieldKey)) {
+            return fieldUniqueOverrides[fieldKey] == true
+        }
+        if (syncInputMode == SyncInputMode.EXACT_SAME) return false
+        return category?.defaultUniqueInSmartMode ?: true
+    }
+}
 
 data class DroidSpaceUiState(
     val devices: List<VirtualDeviceEntity> = emptyList(),
@@ -251,6 +274,17 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             )
             showSnackbar("Created $brand $model ($customName)")
             openCustomizer(newId)
+        }
+    }
+
+    fun createRandomVm(openCustomizerAfter: Boolean = false) {
+        viewModelScope.launch {
+            val vm = repository.createRandomVm()
+            val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
+            showSnackbar("Random OS: ${vm.manufacturer} ${vm.deviceModel} · ${ver.label} · ${vm.storageQuotaGb}GB")
+            if (openCustomizerAfter) {
+                openCustomizer(vm.id)
+            }
         }
     }
 
@@ -870,36 +904,35 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     // Multi-Device Simultaneous Execution & Master Synchronizer
     // =====================================================================
 
-    fun quickLaunchMultiSync(desiredCount: Int = 2) {
+    fun quickLaunchMultiSync(desiredCount: Int = 4) {
+        val targetCount = desiredCount.coerceIn(1, 24)
         viewModelScope.launch {
-            var currentDevices = uiState.value.devices
-            val presets = listOf(
-                VmPresetTemplate.OPPO_COLOR,
-                VmPresetTemplate.VIVO_FUNTOUCH,
-                VmPresetTemplate.LEGACY_LITE,
-                VmPresetTemplate.BALANCED_DAILY
-            )
-            var idx = 0
-            while (currentDevices.size < desiredCount) {
-                val preset = presets[idx % presets.size]
-                repository.createVmFromTemplate(
-                    template = preset,
-                    customName = "${preset.brand} Space ${currentDevices.size + 1}"
-                )
-                idx++
-                currentDevices = currentDevices + VirtualDeviceEntity(name = "temp")
+            var count = dao.getDeviceCount()
+            while (count < targetCount) {
+                repository.createRandomVm()
+                count++
             }
-            // Reload real inserted list from DB via collect/first or use dao? Let's query cleanly:
-            val finalIds = (uiState.value.devices.takeIf { it.size >= desiredCount }?.map { it.id }
-                ?: dao.getAllDeviceIds()).take(desiredCount)
+            val finalIds = dao.getAllDeviceIds().take(targetCount)
             if (finalIds.isNotEmpty()) {
                 bootMultiVms(finalIds)
             }
         }
     }
 
+    fun spawnAndAddRandomVmToMultiSession() {
+        viewModelScope.launch {
+            val ms = multiSessionFlow.value
+            if (ms.runningVmIds.size >= 24) {
+                showSnackbar("Maximum 24 concurrent virtual devices reached")
+                return@launch
+            }
+            val newVm = repository.createRandomVm()
+            addVmToMultiSession(newVm.id)
+        }
+    }
+
     fun bootMultiVms(vmIds: List<Long>) {
-        val uniqueIds = vmIds.distinct().take(6)
+        val uniqueIds = vmIds.distinct().take(24)
         if (uniqueIds.isEmpty()) return
 
         bootJob?.cancel()
@@ -916,30 +949,39 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                     route = AppScreenRoute.MultiVmSession(uniqueIds),
                     selectedVmId = dev.id,
                     bootPhase = BootPhase.BOOTING,
-                    bootProgress = 0.25f,
-                    bootStatusText = "Starting ${dev.manufacturer} ${dev.deviceModel}...",
+                    bootProgress = 0.35f,
+                    bootStatusText = "Booting ${dev.manufacturer} ${dev.deviceModel}...",
                     isLocked = false,
-                    deviceFrameMode = true
+                    deviceFrameMode = true,
+                    workerStatus = WorkerStatus.WORKING,
+                    workerActivity = "Booting ${dev.osSkinName}..."
                 )
             }
 
+            val firstId = devices.first().id
             multiSessionFlow.value = MultiSessionState(
                 runningVmIds = devices.map { it.id },
                 runtimes = runtimes,
                 syncAllEnabled = true,
-                focusedVmId = null,
-                masterVmId = devices.first().id
+                focusedVmId = firstId,
+                masterVmId = firstId
             )
 
             runtimeState.update {
                 it.copy(route = AppScreenRoute.MultiVmSession(devices.map { d -> d.id }))
             }
 
-            delay(360L)
+            delay(320L)
             multiSessionFlow.update { ms ->
                 ms.copy(
                     runtimes = ms.runtimes.mapValues { (_, rt) ->
-                        rt.copy(bootPhase = BootPhase.RUNNING, bootProgress = 1f, bootStatusText = "Synced & Ready")
+                        rt.copy(
+                            bootPhase = BootPhase.RUNNING,
+                            bootProgress = 1f,
+                            bootStatusText = "Synced & Ready",
+                            workerStatus = WorkerStatus.WORKING,
+                            workerActivity = "Home Ready · Synced"
+                        )
                     }
                 )
             }
@@ -950,10 +992,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     fun addVmToMultiSession(vmId: Long) {
         viewModelScope.launch {
             val ms = multiSessionFlow.value
-            if (vmId in ms.runningVmIds || ms.runningVmIds.size >= 6) return@launch
+            if (vmId in ms.runningVmIds || ms.runningVmIds.size >= 24) return@launch
             val dev = dao.getDeviceById(vmId) ?: return@launch
             repository.markVmBooted(dev)
-            val templateRt = ms.runtimes[ms.masterVmId ?: ms.runningVmIds.firstOrNull()]
+            val templateRt = ms.runtimes[ms.focusedVmId ?: ms.masterVmId ?: ms.runningVmIds.firstOrNull()]
             val newIds = ms.runningVmIds + vmId
             val newRt = RuntimeOsState(
                 route = AppScreenRoute.MultiVmSession(newIds),
@@ -963,16 +1005,20 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 bootStatusText = "Synced & Ready",
                 openAppId = if (ms.syncAllEnabled) templateRt?.openAppId else null,
                 recentApps = if (ms.syncAllEnabled) templateRt?.recentApps.orEmpty() else emptyList(),
-                isLocked = false
+                browserUrl = if (ms.syncAllEnabled) (templateRt?.browserUrl ?: "https://mydevice.io") else "https://mydevice.io",
+                isLocked = false,
+                workerStatus = WorkerStatus.WORKING,
+                workerActivity = if (ms.syncAllEnabled && templateRt != null) templateRt.workerActivity else "Home Ready"
             )
             multiSessionFlow.update {
                 it.copy(
                     runningVmIds = newIds,
-                    runtimes = it.runtimes + (vmId to newRt)
+                    runtimes = it.runtimes + (vmId to newRt),
+                    focusedVmId = it.focusedVmId ?: vmId
                 )
             }
             runtimeState.update { it.copy(route = AppScreenRoute.MultiVmSession(newIds)) }
-            showSnackbar("Added ${dev.name} to Live Sync Space")
+            showSnackbar("Added ${dev.name} (${newIds.size} Live)")
         }
     }
 
@@ -987,11 +1033,80 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             it.copy(
                 runningVmIds = remaining,
                 runtimes = it.runtimes - vmId,
-                focusedVmId = if (it.focusedVmId == vmId) null else it.focusedVmId,
+                focusedVmId = if (it.focusedVmId == vmId) remaining.first() else it.focusedVmId,
                 masterVmId = if (it.masterVmId == vmId) remaining.first() else it.masterVmId
             )
         }
         runtimeState.update { it.copy(route = AppScreenRoute.MultiVmSession(remaining)) }
+    }
+
+    fun togglePauseMultiVm(vmId: Long) {
+        multiSessionFlow.update { ms ->
+            val rt = ms.runtimes[vmId] ?: return@update ms
+            val next = if (rt.workerStatus == WorkerStatus.PAUSED) {
+                rt.copy(workerStatus = WorkerStatus.WORKING, workerActivity = "Resumed · Active", workerError = null)
+            } else {
+                rt.copy(workerStatus = WorkerStatus.PAUSED, workerActivity = "Paused (Stopped)")
+            }
+            ms.copy(runtimes = ms.runtimes + (vmId to next))
+        }
+    }
+
+    fun retryErroredVms() {
+        multiSessionFlow.update { ms ->
+            val updated = ms.runtimes.mapValues { (_, rt) ->
+                if (rt.workerStatus == WorkerStatus.ERROR) {
+                    rt.copy(workerStatus = WorkerStatus.WORKING, workerError = null, workerActivity = "Retrying task...")
+                } else rt
+            }
+            ms.copy(runtimes = updated)
+        }
+        _syncEvents.tryEmit(MultiSyncCommand.BrowserReload(sourceVmId = -1L))
+        showSnackbar("Retried errored virtual devices")
+    }
+
+    fun reportVmBrowserLoaded(vmId: Long, url: String) {
+        val cleanLabel = url.removePrefix("https://").removePrefix("http://").take(26)
+        multiSessionFlow.update { ms ->
+            val updated = if (ms.syncAllEnabled) {
+                ms.runtimes.mapValues { (_, rt) ->
+                    if (rt.workerStatus == WorkerStatus.PAUSED) rt
+                    else rt.copy(
+                        browserUrl = url,
+                        workerStatus = WorkerStatus.WORKING,
+                        workerError = null,
+                        workerActivity = "Web ok · $cleanLabel"
+                    )
+                }
+            } else {
+                val rt = ms.runtimes[vmId] ?: return@update ms
+                ms.runtimes + (vmId to rt.copy(
+                    browserUrl = url,
+                    workerStatus = WorkerStatus.WORKING,
+                    workerError = null,
+                    workerActivity = "Web ok · $cleanLabel"
+                ))
+            }
+            ms.copy(runtimes = updated)
+        }
+    }
+
+    fun reportVmBrowserError(vmId: Long, error: String?) {
+        multiSessionFlow.update { ms ->
+            val rt = ms.runtimes[vmId] ?: return@update ms
+            if (error == null) {
+                val nextStatus = if (rt.workerStatus == WorkerStatus.ERROR) WorkerStatus.WORKING else rt.workerStatus
+                ms.copy(runtimes = ms.runtimes + (vmId to rt.copy(workerStatus = nextStatus, workerError = null)))
+            } else {
+                ms.copy(
+                    runtimes = ms.runtimes + (vmId to rt.copy(
+                        workerStatus = WorkerStatus.ERROR,
+                        workerError = error,
+                        workerActivity = error
+                    ))
+                )
+            }
+        }
     }
 
     fun rebootAllMultiVms() {
@@ -1004,20 +1119,218 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     fun toggleSyncAll() {
         multiSessionFlow.update { ms ->
             val next = !ms.syncAllEnabled
-            showSnackbar(if (next) "Master Sync ON — actions mirror to all running devices" else "Sync OFF — controlling devices independently")
+            showSnackbar(if (next) "Master Sync ON — actions mirror across active devices" else "Sync OFF — controlling devices independently")
             ms.copy(syncAllEnabled = next)
         }
     }
 
+    fun toggleSyncInputMode() {
+        multiSessionFlow.update { ms ->
+            val next = if (ms.syncInputMode == SyncInputMode.SMART_UNIQUE) {
+                SyncInputMode.EXACT_SAME
+            } else {
+                SyncInputMode.SMART_UNIQUE
+            }
+            showSnackbar(
+                if (next == SyncInputMode.SMART_UNIQUE) {
+                    "Smart Unique ON — Names, Emails, Phones auto-differ per device"
+                } else {
+                    "Exact Same ON — All devices copy identical typed input"
+                }
+            )
+            ms.copy(syncInputMode = next)
+        }
+    }
+
+    fun toggleActiveFieldUniqueOverride() {
+        val ms = multiSessionFlow.value
+        val key = ms.activeFieldKey ?: return
+        val category = ms.activeFieldCategory ?: FormFieldCategory.GENERIC_TEXT
+        val currentlyUnique = ms.isFieldUniqueEffective(category, key)
+        val nextUnique = !currentlyUnique
+
+        multiSessionFlow.update { current ->
+            current.copy(fieldUniqueOverrides = current.fieldUniqueOverrides + (key to nextUnique))
+        }
+
+        val focusedId = ms.focusedVmId ?: ms.runningVmIds.firstOrNull() ?: return
+        val selector = ms.activeFieldSelector ?: return
+        if (ms.syncAllEnabled && ms.activeFieldLastValue.isNotEmpty()) {
+            val cmd = MultiSyncCommand.SmartInputSync(
+                sourceVmId = focusedId,
+                fieldKey = key,
+                selectorHint = selector,
+                category = category,
+                rawValue = ms.activeFieldLastValue,
+                overrideUnique = nextUnique
+            )
+            emitBrowserSync(cmd)
+        }
+        showSnackbar(
+            if (nextUnique) "${category.label}: Sending UNIQUE values per device"
+            else "${category.label}: Copying EXACT SAME text to all"
+        )
+    }
+
+    fun reportActiveBrowserField(
+        vmId: Long,
+        fieldKey: String,
+        selectorHint: String,
+        category: FormFieldCategory,
+        typedValue: String,
+        shouldBroadcast: Boolean
+    ) {
+        val ms = multiSessionFlow.value
+        multiSessionFlow.update { current ->
+            current.copy(
+                activeFieldKey = fieldKey,
+                activeFieldSelector = selectorHint,
+                activeFieldCategory = category,
+                activeFieldLastValue = typedValue
+            )
+        }
+        if (shouldBroadcast && ms.syncAllEnabled && vmId == (ms.focusedVmId ?: vmId)) {
+            val override = ms.fieldUniqueOverrides[fieldKey]
+            emitBrowserSync(
+                MultiSyncCommand.SmartInputSync(
+                    sourceVmId = vmId,
+                    fieldKey = fieldKey,
+                    selectorHint = selectorHint,
+                    category = category,
+                    rawValue = typedValue,
+                    overrideUnique = override
+                )
+            )
+        }
+    }
+
+    fun triggerSmartAutoFillAll(sourceVmId: Long = multiSessionFlow.value.focusedVmId ?: -1L) {
+        val ms = multiSessionFlow.value
+        val devsById = uiState.value.devices.associateBy { it.id }
+        multiSessionFlow.update { current ->
+            val targets = if (current.syncAllEnabled) {
+                current.runningVmIds.filter { current.runtimes[it]?.workerStatus != WorkerStatus.PAUSED }.toSet()
+            } else {
+                setOf(sourceVmId)
+            }
+            val updated = current.runtimes.mapValues { (id, rt) ->
+                if (id !in targets) rt
+                else {
+                    val dev = devsById[id]
+                    val tag = if (dev != null) "Filled: ${dev.personaFirstName} (${dev.personaEmail.take(16)}..)" else "Form auto-filled"
+                    rt.copy(
+                        workerStatus = WorkerStatus.WORKING,
+                        workerError = null,
+                        workerActivity = tag
+                    )
+                }
+            }
+            current.copy(runtimes = updated)
+        }
+        _syncEvents.tryEmit(MultiSyncCommand.SmartAutoFillForm(sourceVmId = sourceVmId, includeFrontVm = true))
+        val activeCount = if (ms.syncAllEnabled) {
+            ms.runningVmIds.count { ms.runtimes[it]?.workerStatus != WorkerStatus.PAUSED }
+        } else 1
+        showSnackbar("Smart Auto-Fill + Auto-Select applied on $activeCount device(s)")
+    }
+
+    fun shuffleVmPersona(vmId: Long) {
+        viewModelScope.launch {
+            val existing = uiState.value.devices.find { it.id == vmId } ?: dao.getDeviceById(vmId) ?: return@launch
+            val fresh = VirtualIdentityCatalog.generateUniquePersona()
+            repository.updateVm(
+                existing.copy(
+                    personaFirstName = fresh.firstName,
+                    personaLastName = fresh.lastName,
+                    personaUsername = fresh.username,
+                    personaEmail = fresh.email,
+                    personaPhone = fresh.phone,
+                    personaAddress = fresh.streetAddress,
+                    personaCity = fresh.city,
+                    personaState = fresh.state,
+                    personaPinCode = fresh.pinCode,
+                    personaCountry = fresh.country,
+                    personaDob = fresh.dob,
+                    personaGender = fresh.gender,
+                    personaPassword = fresh.defaultPassword
+                )
+            )
+            showSnackbar("New Persona: ${fresh.firstName} ${fresh.lastName} (${fresh.email})")
+        }
+    }
+
     fun setFocusedMultiVm(vmId: Long?) {
-        multiSessionFlow.update { it.copy(focusedVmId = vmId) }
+        val ms = multiSessionFlow.value
+        val resolved = vmId ?: ms.runningVmIds.firstOrNull()
+        multiSessionFlow.update { it.copy(focusedVmId = resolved, masterVmId = resolved ?: it.masterVmId) }
     }
 
     fun emitBrowserSync(command: MultiSyncCommand) {
         val ms = multiSessionFlow.value
         if (!ms.syncAllEnabled) return
-        if (command.sourceVmId > 0L) {
-            multiSessionFlow.update { it.copy(masterVmId = command.sourceVmId) }
+        val devsById = uiState.value.devices.associateBy { it.id }
+        multiSessionFlow.update { current ->
+            val nextMaster = if (command.sourceVmId > 0L) command.sourceVmId else current.masterVmId
+            val updatedRuntimes = when (command) {
+                is MultiSyncCommand.NavigateUrl -> {
+                    val label = command.url.removePrefix("https://").removePrefix("http://").take(26)
+                    current.runtimes.mapValues { (_, rt) ->
+                        if (rt.workerStatus == WorkerStatus.PAUSED) rt
+                        else rt.copy(
+                            browserUrl = command.url,
+                            workerStatus = WorkerStatus.WORKING,
+                            workerError = null,
+                            workerActivity = "Synced -> $label"
+                        )
+                    }
+                }
+                is MultiSyncCommand.BrowserReload -> current.runtimes.mapValues { (_, rt) ->
+                    if (rt.workerStatus == WorkerStatus.PAUSED) rt
+                    else rt.copy(workerStatus = WorkerStatus.WORKING, workerError = null, workerActivity = "Reloaded page")
+                }
+                is MultiSyncCommand.BrowserWipe -> current.runtimes.mapValues { (_, rt) ->
+                    if (rt.workerStatus == WorkerStatus.PAUSED) rt
+                    else rt.copy(workerStatus = WorkerStatus.WORKING, workerError = null, workerActivity = "Wiped browser ID")
+                }
+                is MultiSyncCommand.BrowserTap -> current.runtimes.mapValues { (_, rt) ->
+                    if (rt.workerStatus == WorkerStatus.PAUSED) rt
+                    else rt.copy(workerStatus = WorkerStatus.WORKING, workerActivity = "Synced tap @ web")
+                }
+                is MultiSyncCommand.SmartInputSync -> {
+                    current.runtimes.mapValues { (id, rt) ->
+                        if (rt.workerStatus == WorkerStatus.PAUSED) rt
+                        else {
+                            val vm = devsById[id]
+                            val applied = if (vm != null) {
+                                VirtualIdentityCatalog.resolveSyncedInputValue(
+                                    targetVm = vm,
+                                    sourceVmId = command.sourceVmId,
+                                    category = command.category,
+                                    rawTypedValue = command.rawValue,
+                                    syncMode = current.syncInputMode,
+                                    perFieldUniqueOverride = command.overrideUnique
+                                )
+                            } else command.rawValue
+                            val preview = if (command.category == FormFieldCategory.PASSWORD) "••••••" else applied.take(18)
+                            rt.copy(
+                                workerStatus = WorkerStatus.WORKING,
+                                workerError = null,
+                                workerActivity = "${command.category.label}: $preview"
+                            )
+                        }
+                    }
+                }
+                is MultiSyncCommand.SmartAutoFillForm -> current.runtimes.mapValues { (id, rt) ->
+                    if (rt.workerStatus == WorkerStatus.PAUSED) rt
+                    else {
+                        val vm = devsById[id]
+                        val tag = if (vm != null) "Filled: ${vm.personaFirstName} · ${vm.personaEmail.take(15)}" else "Form auto-filled"
+                        rt.copy(workerStatus = WorkerStatus.WORKING, workerError = null, workerActivity = tag)
+                    }
+                }
+                else -> current.runtimes
+            }
+            current.copy(masterVmId = nextMaster, runtimes = updatedRuntimes)
         }
         _syncEvents.tryEmit(command)
     }
@@ -1036,11 +1349,24 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             VirtualAppId.BROWSER_FIREFOX,
             VirtualAppId.BROWSER_BRAVE
         )
+        val cleanLabel = resolved.removePrefix("https://").removePrefix("http://").take(26)
         multiSessionFlow.update { ms ->
             val updated = ms.runtimes.mapValues { (_, rt) ->
+                if (rt.workerStatus == WorkerStatus.PAUSED) return@mapValues rt
                 val targetApp = if (rt.openAppId in browserIds) rt.openAppId!! else VirtualAppId.BROWSER_CHROME
                 val recents = (listOf(targetApp) + rt.recentApps.filterNot { it == targetApp }).take(6)
-                rt.copy(openAppId = targetApp, recentApps = recents, showAppDrawer = false, showRecentsOverlay = false, showQuickSettings = false, isLocked = false)
+                rt.copy(
+                    openAppId = targetApp,
+                    recentApps = recents,
+                    browserUrl = resolved,
+                    showAppDrawer = false,
+                    showRecentsOverlay = false,
+                    showQuickSettings = false,
+                    isLocked = false,
+                    workerStatus = WorkerStatus.WORKING,
+                    workerError = null,
+                    workerActivity = "Opening $cleanLabel"
+                )
             }
             ms.copy(runtimes = updated)
         }
@@ -1049,12 +1375,20 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
 
     private fun targetIdsForAction(sourceVmId: Long): Set<Long> {
         val ms = multiSessionFlow.value
-        return if (ms.syncAllEnabled) ms.runningVmIds.toSet() else setOf(sourceVmId)
+        return if (ms.syncAllEnabled) {
+            ms.runningVmIds.filter { ms.runtimes[it]?.workerStatus != WorkerStatus.PAUSED }.toSet()
+        } else {
+            if (ms.runtimes[sourceVmId]?.workerStatus == WorkerStatus.PAUSED) emptySet() else setOf(sourceVmId)
+        }
     }
 
     private inline fun updateTargetRuntimes(sourceVmId: Long, crossinline transform: (RuntimeOsState) -> RuntimeOsState) {
         multiSessionFlow.update { ms ->
-            val targets = if (ms.syncAllEnabled) ms.runningVmIds.toSet() else setOf(sourceVmId)
+            val targets = if (ms.syncAllEnabled) {
+                ms.runningVmIds.filter { ms.runtimes[it]?.workerStatus != WorkerStatus.PAUSED }.toSet()
+            } else {
+                setOf(sourceVmId)
+            }
             val updated = ms.runtimes.mapValues { (id, rt) ->
                 if (id in targets) transform(rt) else rt
             }
@@ -1063,6 +1397,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun multiLaunchApp(sourceVmId: Long, appId: VirtualAppId) {
+        val appName = VirtualAppCatalog.specFor(appId).name
         updateTargetRuntimes(sourceVmId) { rt ->
             val updatedRecents = (listOf(appId) + rt.recentApps.filterNot { it == appId }).take(6)
             rt.copy(
@@ -1070,14 +1405,24 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 recentApps = updatedRecents,
                 showAppDrawer = false,
                 showRecentsOverlay = false,
-                showQuickSettings = false
+                showQuickSettings = false,
+                workerStatus = WorkerStatus.WORKING,
+                workerError = null,
+                workerActivity = "Running $appName"
             )
         }
     }
 
     fun multiVirtualHome(sourceVmId: Long) {
         updateTargetRuntimes(sourceVmId) { rt ->
-            rt.copy(openAppId = null, showAppDrawer = false, showRecentsOverlay = false, showQuickSettings = false)
+            rt.copy(
+                openAppId = null,
+                showAppDrawer = false,
+                showRecentsOverlay = false,
+                showQuickSettings = false,
+                workerStatus = WorkerStatus.IDLE,
+                workerActivity = "Home Screen"
+            )
         }
     }
 
@@ -1093,9 +1438,9 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 rt.showAppDrawer -> rt.copy(showAppDrawer = false)
                 rt.openAppId == VirtualAppId.FILES && rt.currentFilesPath != "/" -> {
                     val parent = rt.currentFilesPath.substringBeforeLast('/').ifEmpty { "/" }
-                    rt.copy(currentFilesPath = parent)
+                    rt.copy(currentFilesPath = parent, workerActivity = "Files: $parent")
                 }
-                rt.openAppId != null -> rt.copy(openAppId = null)
+                rt.openAppId != null -> rt.copy(openAppId = null, workerStatus = WorkerStatus.IDLE, workerActivity = "Home Screen")
                 else -> rt
             }
         }
@@ -1120,7 +1465,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun multiClearAllRecents(sourceVmId: Long) {
-        updateTargetRuntimes(sourceVmId) { it.copy(openAppId = null, recentApps = emptyList(), showRecentsOverlay = false) }
+        updateTargetRuntimes(sourceVmId) { it.copy(openAppId = null, recentApps = emptyList(), showRecentsOverlay = false, workerStatus = WorkerStatus.IDLE, workerActivity = "Cleared Tasks") }
     }
 
     fun multiToggleQuickSettings(sourceVmId: Long, show: Boolean? = null) {
@@ -1130,11 +1475,11 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun multiUnlockDevice(sourceVmId: Long) {
-        updateTargetRuntimes(sourceVmId) { it.copy(isLocked = false) }
+        updateTargetRuntimes(sourceVmId) { it.copy(isLocked = false, workerStatus = WorkerStatus.IDLE, workerActivity = "Unlocked") }
     }
 
     fun multiLockDevice(sourceVmId: Long) {
-        updateTargetRuntimes(sourceVmId) { it.copy(isLocked = true, showQuickSettings = false, showRecentsOverlay = false, showAppDrawer = false) }
+        updateTargetRuntimes(sourceVmId) { it.copy(isLocked = true, showQuickSettings = false, showRecentsOverlay = false, showAppDrawer = false, workerActivity = "Screen Locked") }
     }
 
     fun multiToggleWifi(sourceVmId: Long) {
@@ -1146,13 +1491,16 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun multiNavigateFilesPath(sourceVmId: Long, path: String) {
-        updateTargetRuntimes(sourceVmId) { it.copy(currentFilesPath = path) }
+        updateTargetRuntimes(sourceVmId) { it.copy(currentFilesPath = path, workerStatus = WorkerStatus.WORKING, workerActivity = "Files: $path") }
     }
 
     fun multiNavigateFilesUp(sourceVmId: Long) {
         updateTargetRuntimes(sourceVmId) { rt ->
             if (rt.currentFilesPath == "/") rt
-            else rt.copy(currentFilesPath = rt.currentFilesPath.substringBeforeLast('/').ifEmpty { "/" })
+            else {
+                val up = rt.currentFilesPath.substringBeforeLast('/').ifEmpty { "/" }
+                rt.copy(currentFilesPath = up, workerActivity = "Files: $up")
+            }
         }
     }
 
@@ -1164,6 +1512,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 val path = ms.runtimes[id]?.currentFilesPath ?: "/sdcard"
                 repository.createFolder(id, path, folderName)
             }
+            updateTargetRuntimes(sourceVmId) { it.copy(workerStatus = WorkerStatus.WORKING, workerError = null, workerActivity = "Created folder '$folderName'") }
         }
     }
 
@@ -1178,6 +1527,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 repository.saveTextFile(id, path, fileName, content, matchId)
             }
+            updateTargetRuntimes(sourceVmId) { it.copy(workerStatus = WorkerStatus.WORKING, workerError = null, workerActivity = "Saved $fileName") }
             showSnackbar("Saved $fileName" + if (ms.syncAllEnabled && targets.size > 1) " across ${targets.size} devices" else "")
         }
     }
@@ -1194,6 +1544,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                         ?.let { repository.deleteFileOrFolder(it) }
                 }
             }
+            updateTargetRuntimes(sourceVmId) { it.copy(workerStatus = WorkerStatus.WORKING, workerActivity = "Deleted ${file.name}") }
             showSnackbar("Deleted ${file.name}")
         }
     }
@@ -1202,6 +1553,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         val targets = targetIdsForAction(sourceVmId)
         viewModelScope.launch {
             targets.forEach { repository.clearVmCache(it) }
+            updateTargetRuntimes(sourceVmId) { it.copy(workerStatus = WorkerStatus.WORKING, workerActivity = "Cache cleared") }
             showSnackbar("Cleared cache on ${targets.size} device(s)")
         }
     }
@@ -1212,7 +1564,9 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             targets.forEach { id ->
                 uiState.value.devices.find { it.id == id }?.let { repository.installVirtualApp(it, appId) }
             }
-            showSnackbar("Installed ${VirtualAppCatalog.specFor(appId).name}")
+            val name = VirtualAppCatalog.specFor(appId).name
+            updateTargetRuntimes(sourceVmId) { it.copy(workerStatus = WorkerStatus.WORKING, workerActivity = "Installed $name") }
+            showSnackbar("Installed $name")
         }
     }
 
@@ -1237,6 +1591,8 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             repository.updateVm(updatedFromUi)
             if (origSource != null) {
                 ms.runningVmIds.filterNot { it == sourceVmId }.forEach { otherId ->
+                    val otherRt = ms.runtimes[otherId]
+                    if (otherRt?.workerStatus == WorkerStatus.PAUSED) return@forEach
                     val other = uiState.value.devices.find { it.id == otherId } ?: return@forEach
                     repository.updateVm(
                         other.copy(
@@ -1271,7 +1627,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
 
         if (cmd == "clear") {
             multiSessionFlow.update { ms ->
-                ms.copy(runtimes = ms.runtimes + (vmId to rt.copy(terminalLines = emptyList())))
+                ms.copy(runtimes = ms.runtimes + (vmId to rt.copy(terminalLines = emptyList(), workerStatus = WorkerStatus.WORKING, workerError = null, workerActivity = "vsh cleared")))
             }
             return
         }
@@ -1283,6 +1639,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         val arg1 = parts.getOrNull(1)
         var nextWorkingDir = rt.terminalWorkingDir
         var nextSu = rt.isSuperuserShell
+        var cmdError: String? = null
 
         when (verb) {
             "help" -> {
@@ -1292,7 +1649,8 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             "whoami", "id" -> outputLines += TerminalLine(if (rt.isSuperuserShell) "uid=0(root)" else "uid=10148(u0_a148)")
             "su" -> {
                 if (!vm.virtualRootEnabled) {
-                    outputLines += TerminalLine("su: denied (enable Virtual Root)", isError = true)
+                    cmdError = "su: denied (Root disabled)"
+                    outputLines += TerminalLine(cmdError, isError = true)
                 } else {
                     nextSu = !rt.isSuperuserShell
                     outputLines += TerminalLine(if (nextSu) "Root shell (#)" else "User shell ($)", isAccent = true)
@@ -1306,16 +1664,31 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             }
             "cd" -> {
                 val target = if (arg1 == null || arg1 == "~") "/sdcard" else resolvePath(rt.terminalWorkingDir, arg1)
-                nextWorkingDir = target
-                outputLines += TerminalLine("-> $target")
+                val valid = target == "/" || files.any {
+                    val full = if (it.parentPath == "/") "/${it.name}" else "${it.parentPath}/${it.name}"
+                    it.isDirectory && full == target
+                }
+                if (valid) {
+                    nextWorkingDir = target
+                    outputLines += TerminalLine("-> $target")
+                } else {
+                    cmdError = "cd: $target not found"
+                    outputLines += TerminalLine(cmdError, isError = true)
+                }
             }
             "mkdir" -> if (!arg1.isNullOrBlank()) {
                 viewModelScope.launch { repository.createFolder(vmId, rt.terminalWorkingDir, arg1) }
                 outputLines += TerminalLine("Created '$arg1'")
+            } else {
+                cmdError = "mkdir: missing folder name"
+                outputLines += TerminalLine(cmdError, isError = true)
             }
             "touch" -> if (!arg1.isNullOrBlank()) {
                 viewModelScope.launch { repository.saveTextFile(vmId, rt.terminalWorkingDir, arg1, "") }
                 outputLines += TerminalLine("Created '$arg1'")
+            } else {
+                cmdError = "touch: missing filename"
+                outputLines += TerminalLine(cmdError, isError = true)
             }
             "getprop" -> {
                 outputLines += TerminalLine("[ro.product.brand]: [${vm.manufacturer}]")
@@ -1330,7 +1703,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             "df" -> outputLines += TerminalLine("/data ${vm.storageQuotaGb}G Virtual Block")
             "free" -> outputLines += TerminalLine("Mem: ${vm.ramGb * 1024}MB · Used ${rt.liveRamUsedMb}MB")
             "pm" -> vm.installedPackages.forEach { outputLines += TerminalLine("package:$it") }
-            else -> outputLines += TerminalLine("vsh: $verb (try 'help')", isError = true)
+            else -> {
+                cmdError = "vsh: '$verb' unknown command"
+                outputLines += TerminalLine("$cmdError (try 'help')", isError = true)
+            }
         }
 
         multiSessionFlow.update { ms ->
@@ -1339,7 +1715,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 runtimes = ms.runtimes + (vmId to current.copy(
                     terminalWorkingDir = nextWorkingDir,
                     isSuperuserShell = nextSu,
-                    terminalLines = (current.terminalLines + outputLines).takeLast(120)
+                    terminalLines = (current.terminalLines + outputLines).takeLast(120),
+                    workerStatus = if (cmdError != null) WorkerStatus.ERROR else WorkerStatus.WORKING,
+                    workerError = cmdError,
+                    workerActivity = cmdError ?: "vsh: $cmd"
                 ))
             )
         }
@@ -1353,6 +1732,9 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 val devs = uiState.value.devices.associateBy { it.id }
                 val updated = ms.runtimes.mapValues { (id, rt) ->
                     val vm = devs[id] ?: return@mapValues rt
+                    if (rt.workerStatus == WorkerStatus.PAUSED) {
+                        return@mapValues rt.copy(liveCpuLoadPercent = 0, liveFps = 0)
+                    }
                     val baseRam = 650 + vm.ramGb * 60 + rt.recentApps.sumOf { VirtualAppCatalog.specFor(it).ramMb }
                     val cpu = (if (rt.openAppId != null) 24 else 10) + Random.nextInt(0, 10)
                     rt.copy(
