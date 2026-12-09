@@ -1,0 +1,1369 @@
+package com.example.viewmodel
+
+import android.app.Application
+import androidx.lifecycle.AndroidViewModel
+import androidx.lifecycle.viewModelScope
+import com.example.data.HostHardwareInfo
+import com.example.data.HostPreferences
+import com.example.data.HostSystemProbe
+import com.example.data.StorageBreakdown
+import com.example.data.VirtualEnvironmentRepository
+import com.example.data.db.DroidSpaceDatabase
+import com.example.data.db.VirtualDeviceEntity
+import com.example.data.db.VirtualFileEntity
+import com.example.model.CpuProfile
+import com.example.model.MultiSyncCommand
+import com.example.model.SmoothnessMode
+import com.example.model.VirtualAndroidVersion
+import com.example.model.VirtualAppCatalog
+import com.example.model.VirtualAppId
+import com.example.model.VmPresetTemplate
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.MutableSharedFlow
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.flow.SharingStarted
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asSharedFlow
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.flatMapLatest
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.stateIn
+import kotlinx.coroutines.flow.update
+import kotlinx.coroutines.launch
+import kotlin.math.roundToInt
+import kotlin.random.Random
+
+sealed interface AppScreenRoute {
+    data object HypervisorHome : AppScreenRoute
+    data class VmCustomizer(val vmId: Long) : AppScreenRoute
+    data class VirtualOsSession(val vmId: Long) : AppScreenRoute
+    data class MultiVmSession(val vmIds: List<Long>) : AppScreenRoute
+}
+
+enum class BootPhase { OFF, BOOTING, RUNNING }
+
+data class TerminalLine(
+    val text: String,
+    val isCommand: Boolean = false,
+    val isAccent: Boolean = false,
+    val isError: Boolean = false
+)
+
+data class RuntimeOsState(
+    val route: AppScreenRoute = AppScreenRoute.HypervisorHome,
+    val selectedVmId: Long? = null,
+    val bootPhase: BootPhase = BootPhase.OFF,
+    val bootProgress: Float = 0f,
+    val bootStatusText: String = "",
+    val openAppId: VirtualAppId? = null,
+    val floatingAppId: VirtualAppId? = null,
+    val recentApps: List<VirtualAppId> = emptyList(),
+    val showRecentsOverlay: Boolean = false,
+    val showAppDrawer: Boolean = false,
+    val showQuickSettings: Boolean = false,
+    val isLocked: Boolean = false,
+    val deviceFrameMode: Boolean = true,
+    val virtualWifiOn: Boolean = true,
+    val virtualMobileDataOn: Boolean = true,
+    val virtualBluetoothOn: Boolean = false,
+    val currentFilesPath: String = "/sdcard",
+    val terminalWorkingDir: String = "/sdcard",
+    val terminalLines: List<TerminalLine> = defaultTerminalBanner(),
+    val isSuperuserShell: Boolean = false,
+    val liveCpuLoadPercent: Int = 18,
+    val liveRamUsedMb: Int = 1420,
+    val liveFps: Int = 60,
+    val snackbarMessage: String? = null
+)
+
+private fun defaultTerminalBanner(): List<TerminalLine> = listOf(
+    TerminalLine("DroidSpace Virtual Shell (vsh 2.8.1)", isAccent = true),
+    TerminalLine("Type 'help' for available commands, 'neofetch' for VM summary."),
+    TerminalLine("")
+)
+
+data class MultiSessionState(
+    val runningVmIds: List<Long> = emptyList(),
+    val runtimes: Map<Long, RuntimeOsState> = emptyMap(),
+    val syncAllEnabled: Boolean = true,
+    val focusedVmId: Long? = null,
+    val masterVmId: Long? = null
+)
+
+data class DroidSpaceUiState(
+    val devices: List<VirtualDeviceEntity> = emptyList(),
+    val hostInfo: HostHardwareInfo,
+    val hostPrefs: HostPreferences = HostPreferences(),
+    val activeVm: VirtualDeviceEntity? = null,
+    val activeVmFiles: List<VirtualFileEntity> = emptyList(),
+    val storageBreakdown: StorageBreakdown? = null,
+    val runtime: RuntimeOsState = RuntimeOsState(),
+    val multiSession: MultiSessionState = MultiSessionState(),
+    val multiVmFiles: Map<Long, List<VirtualFileEntity>> = emptyMap(),
+    val isInitialized: Boolean = false
+)
+
+@OptIn(ExperimentalCoroutinesApi::class)
+class DroidSpaceViewModel(application: Application) : AndroidViewModel(application) {
+
+    private val dao = DroidSpaceDatabase.getInstance(application).virtualDao()
+    private val repository = VirtualEnvironmentRepository(application, dao)
+    private val hostInfo = HostSystemProbe.readHostInfo(application)
+
+    private val runtimeState = MutableStateFlow(RuntimeOsState())
+    private val selectedVmIdFlow = MutableStateFlow<Long?>(null)
+    private val multiSessionFlow = MutableStateFlow(MultiSessionState())
+    private val _syncEvents = MutableSharedFlow<MultiSyncCommand>(extraBufferCapacity = 32)
+    val syncEvents: SharedFlow<MultiSyncCommand> = _syncEvents.asSharedFlow()
+
+    private var bootJob: Job? = null
+    private var telemetryJob: Job? = null
+    private var multiTelemetryJob: Job? = null
+    private val sessionStartTime = System.currentTimeMillis()
+
+    private val activeVmFlow = selectedVmIdFlow.flatMapLatest { id ->
+        if (id == null) flowOf(null) else repository.observeDevice(id)
+    }
+
+    private val activeVmFilesFlow = selectedVmIdFlow.flatMapLatest { id ->
+        if (id == null) flowOf(emptyList()) else repository.observeAllFiles(id)
+    }
+
+    private val multiVmFilesFlow = multiSessionFlow
+        .map { it.runningVmIds }
+        .flatMapLatest { ids ->
+            if (ids.isEmpty()) {
+                flowOf(emptyMap())
+            } else {
+                combine(ids.map { id -> repository.observeAllFiles(id).map { id to it } }) { pairs ->
+                    pairs.toMap()
+                }
+            }
+        }
+
+    private val baseStateFlow = combine(
+        repository.allDevices,
+        repository.hostPreferences,
+        activeVmFlow,
+        activeVmFilesFlow,
+        runtimeState
+    ) { devices, prefs, activeVm, files, runtime ->
+        val breakdown = if (activeVm != null) {
+            repository.calculateStorageBreakdown(activeVm, files)
+        } else null
+
+        DroidSpaceUiState(
+            devices = devices,
+            hostInfo = hostInfo,
+            hostPrefs = prefs,
+            activeVm = activeVm,
+            activeVmFiles = files,
+            storageBreakdown = breakdown,
+            runtime = runtime,
+            isInitialized = true
+        )
+    }
+
+    val uiState: StateFlow<DroidSpaceUiState> = combine(
+        baseStateFlow,
+        multiSessionFlow,
+        multiVmFilesFlow
+    ) { base, multiSession, multiFiles ->
+        base.copy(
+            multiSession = multiSession,
+            multiVmFiles = multiFiles
+        )
+    }.stateIn(
+        scope = viewModelScope,
+        started = SharingStarted.WhileSubscribed(5000),
+        initialValue = DroidSpaceUiState(hostInfo = hostInfo)
+    )
+
+    private var didAutoBootOnLaunch = false
+
+    init {
+        viewModelScope.launch {
+            repository.ensureDefaultVmSeeded()
+            combine(repository.allDevices, repository.hostPreferences) { devices, prefs ->
+                devices to prefs
+            }.collect { (devices, prefs) ->
+                if (!didAutoBootOnLaunch && prefs.autoBootLastVm && devices.isNotEmpty() && runtimeState.value.route == AppScreenRoute.HypervisorHome) {
+                    didAutoBootOnLaunch = true
+                    val target = devices.find { it.id == prefs.lastBootedVmId } ?: devices.first()
+                    bootVmInternal(target, forceAnimation = false)
+                }
+            }
+        }
+    }
+
+    fun calculateStorageForCard(device: VirtualDeviceEntity): StorageBreakdown {
+        return repository.calculateStorageBreakdown(device, emptyList())
+    }
+
+    fun calculateStorageForCardWithFiles(device: VirtualDeviceEntity, files: List<VirtualFileEntity>): StorageBreakdown {
+        return repository.calculateStorageBreakdown(device, files)
+    }
+
+    fun setHostDarkTheme(enabled: Boolean) {
+        viewModelScope.launch { repository.setHostDarkTheme(enabled) }
+    }
+
+    fun setFastBootEnabled(enabled: Boolean) {
+        viewModelScope.launch { repository.setFastBootEnabled(enabled) }
+    }
+
+    fun setAutoBootLastVm(enabled: Boolean) {
+        viewModelScope.launch { repository.setAutoBootLastVm(enabled) }
+    }
+
+    fun createNewVm(
+        template: VmPresetTemplate,
+        customName: String,
+        storageGb: Int,
+        ramGb: Int,
+        androidApi: Int,
+        brand: String,
+        model: String,
+        modelCode: String,
+        osSkin: String,
+        soc: String,
+        gpuVendor: String,
+        gpuRenderer: String
+    ) {
+        viewModelScope.launch {
+            val newId = repository.createVmFromTemplate(
+                template = template,
+                customName = customName,
+                customStorageGb = storageGb,
+                customRamGb = ramGb,
+                customAndroidApi = androidApi,
+                customBrand = brand,
+                customModel = model,
+                customModelCode = modelCode,
+                customOsSkin = osSkin,
+                customSoc = soc,
+                customGpuVendor = gpuVendor,
+                customGpuRenderer = gpuRenderer
+            )
+            showSnackbar("Created $brand $model ($customName)")
+            openCustomizer(newId)
+        }
+    }
+
+    fun cloneVm(device: VirtualDeviceEntity) {
+        viewModelScope.launch {
+            repository.cloneVm(device)
+            showSnackbar("Cloned ${device.name}")
+        }
+    }
+
+    fun deleteVm(device: VirtualDeviceEntity) {
+        viewModelScope.launch {
+            repository.deleteVm(device.id)
+            if (selectedVmIdFlow.value == device.id) {
+                selectedVmIdFlow.value = null
+                runtimeState.update { it.copy(route = AppScreenRoute.HypervisorHome) }
+            }
+            showSnackbar("Removed ${device.name}")
+        }
+    }
+
+    fun updateVm(device: VirtualDeviceEntity) {
+        viewModelScope.launch {
+            repository.updateVm(device)
+        }
+    }
+
+    fun clearVmCache(vmId: Long) {
+        viewModelScope.launch {
+            repository.clearVmCache(vmId)
+            showSnackbar("Virtual Dalvik & shader cache cleared")
+        }
+    }
+
+    fun openCustomizer(vmId: Long) {
+        selectedVmIdFlow.value = vmId
+        runtimeState.update {
+            it.copy(
+                selectedVmId = vmId,
+                route = AppScreenRoute.VmCustomizer(vmId)
+            )
+        }
+    }
+
+    fun backToHypervisor() {
+        bootJob?.cancel()
+        telemetryJob?.cancel()
+        multiTelemetryJob?.cancel()
+        multiSessionFlow.value = MultiSessionState()
+        runtimeState.update {
+            it.copy(
+                route = AppScreenRoute.HypervisorHome,
+                bootPhase = BootPhase.OFF,
+                openAppId = null,
+                showRecentsOverlay = false,
+                showAppDrawer = false
+            )
+        }
+    }
+
+    fun bootVm(vmId: Long) {
+        viewModelScope.launch {
+            val device = uiState.value.devices.find { it.id == vmId }
+                ?: dao.getDeviceById(vmId)
+                ?: return@launch
+            bootVmInternal(device, forceAnimation = false)
+        }
+    }
+
+    fun rebootCurrentVm() {
+        val vmId = selectedVmIdFlow.value ?: return
+        viewModelScope.launch {
+            val device = uiState.value.activeVm
+                ?: dao.getDeviceById(vmId)
+                ?: return@launch
+            bootVmInternal(device, forceAnimation = true)
+        }
+    }
+
+    private fun bootVmInternal(device: VirtualDeviceEntity, forceAnimation: Boolean) {
+        selectedVmIdFlow.value = device.id
+        val fastBoot = uiState.value.hostPrefs.fastBootEnabled
+        val smoothMode = effectiveSmoothness(device)
+        val skipDelay = !forceAnimation && (fastBoot || smoothMode == SmoothnessMode.ECO_LITE)
+
+        bootJob?.cancel()
+        telemetryJob?.cancel()
+
+        viewModelScope.launch {
+            repository.markVmBooted(device)
+        }
+
+        runtimeState.update {
+            it.copy(
+                selectedVmId = device.id,
+                route = AppScreenRoute.VirtualOsSession(device.id),
+                bootPhase = if (skipDelay) BootPhase.RUNNING else BootPhase.BOOTING,
+                bootProgress = if (skipDelay) 1f else 0.1f,
+                bootStatusText = if (skipDelay) "Ready" else "Booting ${device.manufacturer} ${device.deviceModel} (${VirtualAndroidVersion.fromApi(device.androidVersionApi).label})...",
+                openAppId = null,
+                floatingAppId = null,
+                recentApps = emptyList(),
+                showRecentsOverlay = false,
+                showAppDrawer = false,
+                showQuickSettings = false,
+                isLocked = device.lockScreenEnabled,
+                currentFilesPath = "/sdcard",
+                terminalWorkingDir = "/sdcard",
+                terminalLines = defaultTerminalBanner(),
+                isSuperuserShell = false
+            )
+        }
+
+        if (!skipDelay) {
+            bootJob = viewModelScope.launch {
+                val stages = listOf(
+                    0.30f to "Mounting ${device.storageQuotaGb} GB storage & ${device.osSkinName}...",
+                    0.62f to "Applying ${device.cpuCores} vCores, ${device.ramGb} GB RAM & ${device.dpiScale} DPI...",
+                    0.88f to "Starting ${device.manufacturer} SystemUI & browser identity...",
+                    1.00f to "Environment ready"
+                )
+                for ((progress, text) in stages) {
+                    delay(if (forceAnimation) 220L else 300L)
+                    runtimeState.update {
+                        it.copy(bootProgress = progress, bootStatusText = text)
+                    }
+                }
+                delay(150L)
+                runtimeState.update { it.copy(bootPhase = BootPhase.RUNNING) }
+            }
+        }
+
+        startTelemetryLoop(device)
+    }
+
+    private fun startTelemetryLoop(initialDevice: VirtualDeviceEntity) {
+        telemetryJob?.cancel()
+        telemetryJob = viewModelScope.launch {
+            while (true) {
+                val currentVm = uiState.value.activeVm ?: initialDevice
+                val runtime = runtimeState.value
+                val openAppsRam = runtime.recentApps.sumOf { VirtualAppCatalog.specFor(it).ramMb }
+                val baseOsRam = 680 + (currentVm.ramGb * 75)
+                val totalRamMb = currentVm.ramGb * 1024
+                val usedRam = (baseOsRam + openAppsRam + Random.nextInt(-18, 24))
+                    .coerceIn(400, (totalRamMb * 0.92f).toInt())
+
+                val cpuProfile = CpuProfile.entries.find { it.name == currentVm.cpuProfileKey }
+                    ?: CpuProfile.BALANCED
+                val baseCpu = when {
+                    runtime.openAppId != null -> 26
+                    runtime.showAppDrawer -> 18
+                    else -> 9
+                }
+                val cpuLoad = ((baseCpu * cpuProfile.speedMultiplier) + Random.nextInt(0, 12))
+                    .roundToInt().coerceIn(4, 96)
+
+                val fpsTarget = when (effectiveSmoothness(currentVm)) {
+                    SmoothnessMode.ECO_LITE -> 60
+                    SmoothnessMode.BALANCED_60 -> 60
+                    SmoothnessMode.TURBO_ULTRA -> 120
+                    SmoothnessMode.AUTO -> 60
+                }
+                val liveFps = (fpsTarget - Random.nextInt(0, 2)).coerceAtLeast(58)
+
+                runtimeState.update {
+                    it.copy(
+                        liveCpuLoadPercent = cpuLoad,
+                        liveRamUsedMb = usedRam,
+                        liveFps = liveFps
+                    )
+                }
+
+                val intervalMs = if (effectiveSmoothness(currentVm) == SmoothnessMode.ECO_LITE) 2500L else 1400L
+                delay(intervalMs)
+            }
+        }
+    }
+
+    fun effectiveSmoothness(device: VirtualDeviceEntity): SmoothnessMode {
+        val chosen = SmoothnessMode.fromKey(device.smoothnessModeKey)
+        return if (chosen == SmoothnessMode.AUTO) hostInfo.recommendedSmoothness else chosen
+    }
+
+    // Virtual OS Navigation & Controls
+    fun unlockVirtualDevice() {
+        runtimeState.update { it.copy(isLocked = false) }
+    }
+
+    fun lockVirtualDevice() {
+        runtimeState.update { it.copy(isLocked = true, showQuickSettings = false, showRecentsOverlay = false, showAppDrawer = false) }
+    }
+
+    fun toggleQuickSettings(show: Boolean? = null) {
+        runtimeState.update { state ->
+            state.copy(
+                showQuickSettings = show ?: !state.showQuickSettings,
+                showAppDrawer = false,
+                showRecentsOverlay = false
+            )
+        }
+    }
+
+    fun openFloatingApp(appId: VirtualAppId) {
+        runtimeState.update { state ->
+            val updatedRecents = (listOf(appId) + state.recentApps.filterNot { it == appId }).take(6)
+            state.copy(
+                floatingAppId = appId,
+                recentApps = updatedRecents,
+                showRecentsOverlay = false,
+                showAppDrawer = false,
+                openAppId = if (state.openAppId == appId) null else state.openAppId
+            )
+        }
+    }
+
+    fun closeFloatingApp() {
+        runtimeState.update { it.copy(floatingAppId = null) }
+    }
+
+    fun expandFloatingApp() {
+        runtimeState.update { state ->
+            val target = state.floatingAppId ?: return@update state
+            state.copy(openAppId = target, floatingAppId = null)
+        }
+    }
+
+    fun launchVirtualApp(appId: VirtualAppId) {
+        runtimeState.update { state ->
+            val updatedRecents = (listOf(appId) + state.recentApps.filterNot { it == appId }).take(6)
+            state.copy(
+                openAppId = appId,
+                floatingAppId = if (state.floatingAppId == appId) null else state.floatingAppId,
+                recentApps = updatedRecents,
+                showAppDrawer = false,
+                showRecentsOverlay = false,
+                showQuickSettings = false
+            )
+        }
+    }
+
+    fun virtualHome() {
+        runtimeState.update {
+            it.copy(
+                openAppId = null,
+                showAppDrawer = false,
+                showRecentsOverlay = false,
+                showQuickSettings = false
+            )
+        }
+    }
+
+    fun virtualBack(): Boolean {
+        val state = runtimeState.value
+        return when {
+            state.showQuickSettings -> {
+                runtimeState.update { it.copy(showQuickSettings = false) }
+                true
+            }
+            state.showRecentsOverlay -> {
+                runtimeState.update { it.copy(showRecentsOverlay = false) }
+                true
+            }
+            state.showAppDrawer -> {
+                runtimeState.update { it.copy(showAppDrawer = false) }
+                true
+            }
+            state.openAppId == VirtualAppId.FILES && state.currentFilesPath != "/" -> {
+                navigateFilesUp()
+                true
+            }
+            state.openAppId != null -> {
+                runtimeState.update { it.copy(openAppId = null) }
+                true
+            }
+            else -> false
+        }
+    }
+
+    fun toggleRecents() {
+        runtimeState.update {
+            it.copy(
+                showRecentsOverlay = !it.showRecentsOverlay,
+                showAppDrawer = false,
+                showQuickSettings = false
+            )
+        }
+    }
+
+    fun closeRecentApp(appId: VirtualAppId) {
+        runtimeState.update { state ->
+            val nextOpen = if (state.openAppId == appId) null else state.openAppId
+            val nextFloating = if (state.floatingAppId == appId) null else state.floatingAppId
+            state.copy(
+                openAppId = nextOpen,
+                floatingAppId = nextFloating,
+                recentApps = state.recentApps.filterNot { it == appId }
+            )
+        }
+    }
+
+    fun clearAllRecentApps() {
+        runtimeState.update {
+            it.copy(
+                openAppId = null,
+                floatingAppId = null,
+                recentApps = emptyList(),
+                showRecentsOverlay = false
+            )
+        }
+    }
+
+    fun toggleAppDrawer(show: Boolean) {
+        runtimeState.update { it.copy(showAppDrawer = show, showRecentsOverlay = false, showQuickSettings = false) }
+    }
+
+    fun toggleDeviceFrame() {
+        runtimeState.update { it.copy(deviceFrameMode = !it.deviceFrameMode) }
+    }
+
+    fun toggleVirtualWifi() {
+        runtimeState.update { it.copy(virtualWifiOn = !it.virtualWifiOn) }
+    }
+
+    fun toggleVirtualData() {
+        runtimeState.update { it.copy(virtualMobileDataOn = !it.virtualMobileDataOn) }
+    }
+
+    fun toggleVirtualBluetooth() {
+        runtimeState.update { it.copy(virtualBluetoothOn = !it.virtualBluetoothOn) }
+    }
+
+    // Virtual Filesystem
+    fun navigateFilesPath(path: String) {
+        runtimeState.update { it.copy(currentFilesPath = path) }
+    }
+
+    fun navigateFilesUp() {
+        val current = runtimeState.value.currentFilesPath
+        if (current == "/") return
+        val parent = current.substringBeforeLast('/').ifEmpty { "/" }
+        runtimeState.update { it.copy(currentFilesPath = parent) }
+    }
+
+    fun createVirtualFolder(folderName: String) {
+        val vmId = selectedVmIdFlow.value ?: return
+        val path = runtimeState.value.currentFilesPath
+        viewModelScope.launch {
+            val ok = repository.createFolder(vmId, path, folderName)
+            if (!ok) showSnackbar("Folder already exists or invalid name")
+        }
+    }
+
+    fun saveVirtualFile(fileName: String, content: String, existingId: Long? = null, targetPath: String? = null) {
+        val vmId = selectedVmIdFlow.value ?: return
+        val path = targetPath ?: runtimeState.value.currentFilesPath
+        viewModelScope.launch {
+            repository.saveTextFile(vmId, path, fileName, content, existingId)
+            showSnackbar("Saved $fileName")
+        }
+    }
+
+    fun deleteVirtualFile(file: VirtualFileEntity) {
+        viewModelScope.launch {
+            repository.deleteFileOrFolder(file)
+            showSnackbar("Deleted ${file.name}")
+        }
+    }
+
+    fun installAppInVm(appId: VirtualAppId) {
+        val vm = uiState.value.activeVm ?: return
+        viewModelScope.launch {
+            repository.installVirtualApp(vm, appId)
+            showSnackbar("Installed ${VirtualAppCatalog.specFor(appId).name}")
+        }
+    }
+
+    fun uninstallAppInVm(appId: VirtualAppId) {
+        val vm = uiState.value.activeVm ?: return
+        viewModelScope.launch {
+            repository.uninstallVirtualApp(vm, appId)
+            closeRecentApp(appId)
+            showSnackbar("Uninstalled ${VirtualAppCatalog.specFor(appId).name}")
+        }
+    }
+
+    // Virtual Terminal Shell (`vsh`)
+    fun executeTerminalCommand(rawCommand: String) {
+        val cmd = rawCommand.trim()
+        if (cmd.isEmpty()) return
+
+        val vm = uiState.value.activeVm ?: return
+        val files = uiState.value.activeVmFiles
+        val storage = uiState.value.storageBreakdown
+        val runtime = runtimeState.value
+        val promptPrefix = if (runtime.isSuperuserShell) "${vm.deviceModel.lowercase().replace(" ", "")}:/#" else "${vm.deviceModel.lowercase().replace(" ", "")}:/$"
+
+        if (cmd == "clear") {
+            runtimeState.update { it.copy(terminalLines = emptyList()) }
+            return
+        }
+
+        val outputLines = mutableListOf<TerminalLine>()
+        outputLines += TerminalLine("$promptPrefix $cmd", isCommand = true)
+
+        val parts = cmd.split(Regex("\\s+"))
+        val verb = parts.firstOrNull()?.lowercase() ?: ""
+        val arg1 = parts.getOrNull(1)
+        val arg2 = parts.getOrNull(2)
+
+        when (verb) {
+            "help" -> {
+                outputLines += TerminalLine("Available vsh commands:", isAccent = true)
+                outputLines += TerminalLine("  neofetch         Show virtual OS & hardware summary")
+                outputLines += TerminalLine("  df -h            Show virtual storage partitions")
+                outputLines += TerminalLine("  free -m          Show allocated virtual RAM usage")
+                outputLines += TerminalLine("  ls [path]        List virtual directory contents")
+                outputLines += TerminalLine("  cd <path>        Change virtual working directory")
+                outputLines += TerminalLine("  pwd              Print working directory")
+                outputLines += TerminalLine("  mkdir <name>     Create folder in current path")
+                outputLines += TerminalLine("  touch <file>     Create empty file in current path")
+                outputLines += TerminalLine("  cat <file>       Read file content")
+                outputLines += TerminalLine("  getprop          Inspect virtual Android properties")
+                outputLines += TerminalLine("  setprop <k> <v>  Customize DPI, model, or root flag")
+                outputLines += TerminalLine("  pm list          List installed virtual packages")
+                outputLines += TerminalLine("  su               Toggle virtual root shell")
+                outputLines += TerminalLine("  clear            Clear terminal screen")
+            }
+            "uname" -> {
+                val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
+                outputLines += TerminalLine("Linux droidspace-vm 6.6.30-android${ver.apiLevel}-gki #1 SMP PREEMPT ${vm.cpuCores}x ${hostInfo.primaryAbi}")
+            }
+            "whoami", "id" -> {
+                if (runtime.isSuperuserShell) {
+                    outputLines += TerminalLine("uid=0(root) gid=0(root) groups=0(root) context=u:r:su:s0", isAccent = true)
+                } else {
+                    outputLines += TerminalLine("uid=10148(u0_a148) gid=10148(u0_a148) context=u:r:untrusted_app:s0")
+                }
+            }
+            "pwd" -> {
+                outputLines += TerminalLine(runtime.terminalWorkingDir)
+            }
+            "su" -> {
+                if (!vm.virtualRootEnabled) {
+                    outputLines += TerminalLine("su: permission denied (enable Virtual Root in Settings)", isError = true)
+                } else {
+                    val nextRoot = !runtime.isSuperuserShell
+                    runtimeState.update { it.copy(isSuperuserShell = nextRoot) }
+                    outputLines += TerminalLine(
+                        if (nextRoot) "Switched to root shell (#)" else "Exited root shell ($)",
+                        isAccent = true
+                    )
+                }
+            }
+            "df" -> {
+                val usedGb = (storage?.totalUsedMb ?: 2500f) / 1024f
+                val totalGb = vm.storageQuotaGb.toFloat()
+                val pct = ((usedGb / totalGb) * 100f).roundToInt()
+                outputLines += TerminalLine("Filesystem         Size   Used  Avail Use% Mounted on", isAccent = true)
+                outputLines += TerminalLine(
+                    String.format(
+                        "/dev/block/vda1   %4dG  %4.1fG  %4.1fG %3d%% /data",
+                        vm.storageQuotaGb, usedGb, (totalGb - usedGb).coerceAtLeast(0f), pct
+                    )
+                )
+                outputLines += TerminalLine(
+                    String.format(
+                        "/dev/block/sys    %4dM  %4.0fM  %4.0fM  78%% /system",
+                        vm.systemPartitionMb, storage?.systemMb ?: 2100f,
+                        (vm.systemPartitionMb - (storage?.systemMb ?: 2100f)).coerceAtLeast(0f)
+                    )
+                )
+            }
+            "free" -> {
+                val totalMb = vm.ramGb * 1024
+                val used = runtime.liveRamUsedMb
+                val free = (totalMb - used).coerceAtLeast(0)
+                outputLines += TerminalLine("              total     used     free   zram", isAccent = true)
+                outputLines += TerminalLine(
+                    String.format("Mem:         %6d   %6d   %6d   %s", totalMb, used, free, if (vm.zramEnabled) "2048M" else "0M")
+                )
+            }
+            "ls" -> {
+                val target = resolvePath(runtime.terminalWorkingDir, arg1)
+                val entries = files.filter { it.parentPath == target }
+                if (entries.isEmpty()) {
+                    outputLines += TerminalLine("(empty directory)")
+                } else {
+                    entries.forEach { entry ->
+                        val tag = if (entry.isDirectory) "d" else "-"
+                        val sizeStr = if (entry.isDirectory) "<DIR>" else "${entry.sizeBytes}B"
+                        outputLines += TerminalLine("$tag  ${sizeStr.padEnd(10)} ${entry.name}", isAccent = entry.isDirectory)
+                    }
+                }
+            }
+            "cd" -> {
+                val target = if (arg1 == null || arg1 == "~") "/sdcard" else resolvePath(runtime.terminalWorkingDir, arg1)
+                val valid = target == "/" || files.any {
+                    val full = if (it.parentPath == "/") "/${it.name}" else "${it.parentPath}/${it.name}"
+                    it.isDirectory && full == target
+                }
+                if (valid) {
+                    runtimeState.update { it.copy(terminalWorkingDir = target) }
+                    outputLines += TerminalLine("-> $target")
+                } else {
+                    outputLines += TerminalLine("cd: $target: No such directory", isError = true)
+                }
+            }
+            "mkdir" -> {
+                if (arg1.isNullOrBlank()) {
+                    outputLines += TerminalLine("usage: mkdir <folder_name>", isError = true)
+                } else {
+                    viewModelScope.launch { repository.createFolder(vm.id, runtime.terminalWorkingDir, arg1) }
+                    outputLines += TerminalLine("Created directory '$arg1'")
+                }
+            }
+            "touch" -> {
+                if (arg1.isNullOrBlank()) {
+                    outputLines += TerminalLine("usage: touch <filename>", isError = true)
+                } else {
+                    viewModelScope.launch { repository.saveTextFile(vm.id, runtime.terminalWorkingDir, arg1, "") }
+                    outputLines += TerminalLine("Created file '$arg1'")
+                }
+            }
+            "cat" -> {
+                if (arg1.isNullOrBlank()) {
+                    outputLines += TerminalLine("usage: cat <filename>", isError = true)
+                } else {
+                    val match = files.find { it.parentPath == runtime.terminalWorkingDir && it.name == arg1 && !it.isDirectory }
+                    if (match == null) {
+                        outputLines += TerminalLine("cat: $arg1: No such file", isError = true)
+                    } else {
+                        match.content.lines().forEach { line -> outputLines += TerminalLine(line) }
+                    }
+                }
+            }
+            "getprop" -> {
+                outputLines += TerminalLine("[ro.product.model]: [${vm.deviceModel}]")
+                outputLines += TerminalLine("[ro.product.manufacturer]: [${vm.manufacturer}]")
+                outputLines += TerminalLine("[ro.build.version.sdk]: [${vm.androidVersionApi}]")
+                outputLines += TerminalLine("[ro.sf.lcd_density]: [${vm.dpiScale}]")
+                outputLines += TerminalLine("[persist.droidspace.storage_gb]: [${vm.storageQuotaGb}]")
+                outputLines += TerminalLine("[persist.droidspace.ram_gb]: [${vm.ramGb}]")
+                outputLines += TerminalLine("[persist.droidspace.root]: [${vm.virtualRootEnabled}]")
+            }
+            "setprop" -> {
+                if (arg1 == null || arg2 == null) {
+                    outputLines += TerminalLine("usage: setprop <ro.sf.lcd_density|ro.product.model> <value>", isError = true)
+                } else {
+                    when (arg1) {
+                        "ro.sf.lcd_density" -> {
+                            val dpi = arg2.toIntOrNull()?.coerceIn(240, 560)
+                            if (dpi != null) {
+                                updateVm(vm.copy(dpiScale = dpi))
+                                outputLines += TerminalLine("Updated virtual DPI to $dpi", isAccent = true)
+                            } else {
+                                outputLines += TerminalLine("Invalid DPI value (240..560)", isError = true)
+                            }
+                        }
+                        "ro.product.model" -> {
+                            updateVm(vm.copy(deviceModel = parts.drop(2).joinToString(" ")))
+                            outputLines += TerminalLine("Updated virtual device model", isAccent = true)
+                        }
+                        else -> outputLines += TerminalLine("Property '$arg1' is read-only or unknown", isError = true)
+                    }
+                }
+            }
+            "pm" -> {
+                vm.installedPackages.forEach { pkg ->
+                    outputLines += TerminalLine("package:$pkg")
+                }
+            }
+            "uptime" -> {
+                val secs = (System.currentTimeMillis() - sessionStartTime) / 1000L
+                outputLines += TerminalLine("up ${secs / 60}m ${secs % 60}s, load avg: 0.${runtime.liveCpuLoadPercent}, 0.14, 0.08")
+            }
+            "neofetch" -> {
+                val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
+                outputLines += TerminalLine("   .--.      ${vm.name}@droidspace", isAccent = true)
+                outputLines += TerminalLine("  |o_o |     OS: ${ver.label} (API ${ver.apiLevel})")
+                outputLines += TerminalLine("  |:_/ |     Device: ${vm.manufacturer} ${vm.deviceModel}")
+                outputLines += TerminalLine(" //   \\ \\    Storage: ${vm.storageQuotaGb} GB Virtual Block")
+                outputLines += TerminalLine("(|     | )   Memory: ${runtime.liveRamUsedMb}MB / ${vm.ramGb * 1024}MB")
+                outputLines += TerminalLine("/'\\_   _/`\\  CPU: ${vm.cpuCores} vCores (${vm.cpuProfileKey})")
+                outputLines += TerminalLine("\\___)=(___/  DPI: ${vm.dpiScale} · Smoothness: ${effectiveSmoothness(vm).label}")
+            }
+            else -> {
+                outputLines += TerminalLine("vsh: $verb: command not found (try 'help')", isError = true)
+            }
+        }
+
+        runtimeState.update { state ->
+            state.copy(terminalLines = (state.terminalLines + outputLines).takeLast(160))
+        }
+    }
+
+    private fun resolvePath(cwd: String, target: String?): String {
+        if (target.isNullOrBlank() || target == ".") return cwd
+        if (target == "..") return cwd.substringBeforeLast('/').ifEmpty { "/" }
+        return if (target.startsWith("/")) {
+            target.trimEnd('/').ifEmpty { "/" }
+        } else {
+            val base = if (cwd == "/") "" else cwd
+            "$base/$target".trimEnd('/').ifEmpty { "/" }
+        }
+    }
+
+    fun showSnackbar(message: String) {
+        runtimeState.update { it.copy(snackbarMessage = message) }
+    }
+
+    fun clearSnackbar() {
+        runtimeState.update { it.copy(snackbarMessage = null) }
+    }
+
+    // =====================================================================
+    // Multi-Device Simultaneous Execution & Master Synchronizer
+    // =====================================================================
+
+    fun quickLaunchMultiSync(desiredCount: Int = 2) {
+        viewModelScope.launch {
+            var currentDevices = uiState.value.devices
+            val presets = listOf(
+                VmPresetTemplate.OPPO_COLOR,
+                VmPresetTemplate.VIVO_FUNTOUCH,
+                VmPresetTemplate.LEGACY_LITE,
+                VmPresetTemplate.BALANCED_DAILY
+            )
+            var idx = 0
+            while (currentDevices.size < desiredCount) {
+                val preset = presets[idx % presets.size]
+                repository.createVmFromTemplate(
+                    template = preset,
+                    customName = "${preset.brand} Space ${currentDevices.size + 1}"
+                )
+                idx++
+                currentDevices = currentDevices + VirtualDeviceEntity(name = "temp")
+            }
+            // Reload real inserted list from DB via collect/first or use dao? Let's query cleanly:
+            val finalIds = (uiState.value.devices.takeIf { it.size >= desiredCount }?.map { it.id }
+                ?: dao.getAllDeviceIds()).take(desiredCount)
+            if (finalIds.isNotEmpty()) {
+                bootMultiVms(finalIds)
+            }
+        }
+    }
+
+    fun bootMultiVms(vmIds: List<Long>) {
+        val uniqueIds = vmIds.distinct().take(6)
+        if (uniqueIds.isEmpty()) return
+
+        bootJob?.cancel()
+        telemetryJob?.cancel()
+        multiTelemetryJob?.cancel()
+
+        viewModelScope.launch {
+            val devices = uniqueIds.mapNotNull { dao.getDeviceById(it) }
+            if (devices.isEmpty()) return@launch
+
+            val runtimes = devices.associate { dev ->
+                repository.markVmBooted(dev)
+                dev.id to RuntimeOsState(
+                    route = AppScreenRoute.MultiVmSession(uniqueIds),
+                    selectedVmId = dev.id,
+                    bootPhase = BootPhase.BOOTING,
+                    bootProgress = 0.25f,
+                    bootStatusText = "Starting ${dev.manufacturer} ${dev.deviceModel}...",
+                    isLocked = false,
+                    deviceFrameMode = true
+                )
+            }
+
+            multiSessionFlow.value = MultiSessionState(
+                runningVmIds = devices.map { it.id },
+                runtimes = runtimes,
+                syncAllEnabled = true,
+                focusedVmId = null,
+                masterVmId = devices.first().id
+            )
+
+            runtimeState.update {
+                it.copy(route = AppScreenRoute.MultiVmSession(devices.map { d -> d.id }))
+            }
+
+            delay(360L)
+            multiSessionFlow.update { ms ->
+                ms.copy(
+                    runtimes = ms.runtimes.mapValues { (_, rt) ->
+                        rt.copy(bootPhase = BootPhase.RUNNING, bootProgress = 1f, bootStatusText = "Synced & Ready")
+                    }
+                )
+            }
+            startMultiTelemetryLoop()
+        }
+    }
+
+    fun addVmToMultiSession(vmId: Long) {
+        viewModelScope.launch {
+            val ms = multiSessionFlow.value
+            if (vmId in ms.runningVmIds || ms.runningVmIds.size >= 6) return@launch
+            val dev = dao.getDeviceById(vmId) ?: return@launch
+            repository.markVmBooted(dev)
+            val templateRt = ms.runtimes[ms.masterVmId ?: ms.runningVmIds.firstOrNull()]
+            val newIds = ms.runningVmIds + vmId
+            val newRt = RuntimeOsState(
+                route = AppScreenRoute.MultiVmSession(newIds),
+                selectedVmId = vmId,
+                bootPhase = BootPhase.RUNNING,
+                bootProgress = 1f,
+                bootStatusText = "Synced & Ready",
+                openAppId = if (ms.syncAllEnabled) templateRt?.openAppId else null,
+                recentApps = if (ms.syncAllEnabled) templateRt?.recentApps.orEmpty() else emptyList(),
+                isLocked = false
+            )
+            multiSessionFlow.update {
+                it.copy(
+                    runningVmIds = newIds,
+                    runtimes = it.runtimes + (vmId to newRt)
+                )
+            }
+            runtimeState.update { it.copy(route = AppScreenRoute.MultiVmSession(newIds)) }
+            showSnackbar("Added ${dev.name} to Live Sync Space")
+        }
+    }
+
+    fun removeVmFromMultiSession(vmId: Long) {
+        val ms = multiSessionFlow.value
+        val remaining = ms.runningVmIds.filterNot { it == vmId }
+        if (remaining.isEmpty()) {
+            backToHypervisor()
+            return
+        }
+        multiSessionFlow.update {
+            it.copy(
+                runningVmIds = remaining,
+                runtimes = it.runtimes - vmId,
+                focusedVmId = if (it.focusedVmId == vmId) null else it.focusedVmId,
+                masterVmId = if (it.masterVmId == vmId) remaining.first() else it.masterVmId
+            )
+        }
+        runtimeState.update { it.copy(route = AppScreenRoute.MultiVmSession(remaining)) }
+    }
+
+    fun rebootAllMultiVms() {
+        val ids = multiSessionFlow.value.runningVmIds
+        if (ids.isNotEmpty()) {
+            bootMultiVms(ids)
+        }
+    }
+
+    fun toggleSyncAll() {
+        multiSessionFlow.update { ms ->
+            val next = !ms.syncAllEnabled
+            showSnackbar(if (next) "Master Sync ON — actions mirror to all running devices" else "Sync OFF — controlling devices independently")
+            ms.copy(syncAllEnabled = next)
+        }
+    }
+
+    fun setFocusedMultiVm(vmId: Long?) {
+        multiSessionFlow.update { it.copy(focusedVmId = vmId) }
+    }
+
+    fun emitBrowserSync(command: MultiSyncCommand) {
+        val ms = multiSessionFlow.value
+        if (!ms.syncAllEnabled) return
+        if (command.sourceVmId > 0L) {
+            multiSessionFlow.update { it.copy(masterVmId = command.sourceVmId) }
+        }
+        _syncEvents.tryEmit(command)
+    }
+
+    fun multiBroadcastUrl(rawUrl: String) {
+        val trimmed = rawUrl.trim()
+        if (trimmed.isEmpty()) return
+        val resolved = when {
+            trimmed.startsWith("https://") || trimmed.startsWith("http://") -> trimmed
+            trimmed.contains(".") && !trimmed.contains(" ") -> "https://$trimmed"
+            else -> "https://duckduckgo.com/?q=${java.net.URLEncoder.encode(trimmed, "UTF-8")}"
+        }
+        val browserIds = setOf(
+            VirtualAppId.BROWSER_CHROME,
+            VirtualAppId.BROWSER_SAMSUNG,
+            VirtualAppId.BROWSER_FIREFOX,
+            VirtualAppId.BROWSER_BRAVE
+        )
+        multiSessionFlow.update { ms ->
+            val updated = ms.runtimes.mapValues { (_, rt) ->
+                val targetApp = if (rt.openAppId in browserIds) rt.openAppId!! else VirtualAppId.BROWSER_CHROME
+                val recents = (listOf(targetApp) + rt.recentApps.filterNot { it == targetApp }).take(6)
+                rt.copy(openAppId = targetApp, recentApps = recents, showAppDrawer = false, showRecentsOverlay = false, showQuickSettings = false, isLocked = false)
+            }
+            ms.copy(runtimes = updated)
+        }
+        _syncEvents.tryEmit(MultiSyncCommand.NavigateUrl(sourceVmId = -1L, url = resolved))
+    }
+
+    private fun targetIdsForAction(sourceVmId: Long): Set<Long> {
+        val ms = multiSessionFlow.value
+        return if (ms.syncAllEnabled) ms.runningVmIds.toSet() else setOf(sourceVmId)
+    }
+
+    private inline fun updateTargetRuntimes(sourceVmId: Long, crossinline transform: (RuntimeOsState) -> RuntimeOsState) {
+        multiSessionFlow.update { ms ->
+            val targets = if (ms.syncAllEnabled) ms.runningVmIds.toSet() else setOf(sourceVmId)
+            val updated = ms.runtimes.mapValues { (id, rt) ->
+                if (id in targets) transform(rt) else rt
+            }
+            ms.copy(masterVmId = sourceVmId, runtimes = updated)
+        }
+    }
+
+    fun multiLaunchApp(sourceVmId: Long, appId: VirtualAppId) {
+        updateTargetRuntimes(sourceVmId) { rt ->
+            val updatedRecents = (listOf(appId) + rt.recentApps.filterNot { it == appId }).take(6)
+            rt.copy(
+                openAppId = appId,
+                recentApps = updatedRecents,
+                showAppDrawer = false,
+                showRecentsOverlay = false,
+                showQuickSettings = false
+            )
+        }
+    }
+
+    fun multiVirtualHome(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { rt ->
+            rt.copy(openAppId = null, showAppDrawer = false, showRecentsOverlay = false, showQuickSettings = false)
+        }
+    }
+
+    fun multiVirtualBack(sourceVmId: Long): Boolean {
+        val ms = multiSessionFlow.value
+        val sourceRt = ms.runtimes[sourceVmId] ?: return false
+        val anyOpen = sourceRt.showQuickSettings || sourceRt.showRecentsOverlay || sourceRt.showAppDrawer || sourceRt.openAppId != null
+        if (!anyOpen) return false
+        updateTargetRuntimes(sourceVmId) { rt ->
+            when {
+                rt.showQuickSettings -> rt.copy(showQuickSettings = false)
+                rt.showRecentsOverlay -> rt.copy(showRecentsOverlay = false)
+                rt.showAppDrawer -> rt.copy(showAppDrawer = false)
+                rt.openAppId == VirtualAppId.FILES && rt.currentFilesPath != "/" -> {
+                    val parent = rt.currentFilesPath.substringBeforeLast('/').ifEmpty { "/" }
+                    rt.copy(currentFilesPath = parent)
+                }
+                rt.openAppId != null -> rt.copy(openAppId = null)
+                else -> rt
+            }
+        }
+        return true
+    }
+
+    fun multiToggleAppDrawer(sourceVmId: Long, show: Boolean) {
+        updateTargetRuntimes(sourceVmId) { it.copy(showAppDrawer = show, showRecentsOverlay = false, showQuickSettings = false) }
+    }
+
+    fun multiToggleRecents(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { it.copy(showRecentsOverlay = !it.showRecentsOverlay, showAppDrawer = false, showQuickSettings = false) }
+    }
+
+    fun multiCloseRecentApp(sourceVmId: Long, appId: VirtualAppId) {
+        updateTargetRuntimes(sourceVmId) { rt ->
+            rt.copy(
+                openAppId = if (rt.openAppId == appId) null else rt.openAppId,
+                recentApps = rt.recentApps.filterNot { it == appId }
+            )
+        }
+    }
+
+    fun multiClearAllRecents(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { it.copy(openAppId = null, recentApps = emptyList(), showRecentsOverlay = false) }
+    }
+
+    fun multiToggleQuickSettings(sourceVmId: Long, show: Boolean? = null) {
+        updateTargetRuntimes(sourceVmId) { rt ->
+            rt.copy(showQuickSettings = show ?: !rt.showQuickSettings, showAppDrawer = false, showRecentsOverlay = false)
+        }
+    }
+
+    fun multiUnlockDevice(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { it.copy(isLocked = false) }
+    }
+
+    fun multiLockDevice(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { it.copy(isLocked = true, showQuickSettings = false, showRecentsOverlay = false, showAppDrawer = false) }
+    }
+
+    fun multiToggleWifi(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { it.copy(virtualWifiOn = !it.virtualWifiOn) }
+    }
+
+    fun multiToggleData(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { it.copy(virtualMobileDataOn = !it.virtualMobileDataOn) }
+    }
+
+    fun multiNavigateFilesPath(sourceVmId: Long, path: String) {
+        updateTargetRuntimes(sourceVmId) { it.copy(currentFilesPath = path) }
+    }
+
+    fun multiNavigateFilesUp(sourceVmId: Long) {
+        updateTargetRuntimes(sourceVmId) { rt ->
+            if (rt.currentFilesPath == "/") rt
+            else rt.copy(currentFilesPath = rt.currentFilesPath.substringBeforeLast('/').ifEmpty { "/" })
+        }
+    }
+
+    fun multiCreateFolder(sourceVmId: Long, folderName: String) {
+        val targets = targetIdsForAction(sourceVmId)
+        val ms = multiSessionFlow.value
+        viewModelScope.launch {
+            targets.forEach { id ->
+                val path = ms.runtimes[id]?.currentFilesPath ?: "/sdcard"
+                repository.createFolder(id, path, folderName)
+            }
+        }
+    }
+
+    fun multiSaveFile(sourceVmId: Long, fileName: String, content: String, existingId: Long?, targetPath: String?) {
+        val targets = targetIdsForAction(sourceVmId)
+        val ms = multiSessionFlow.value
+        viewModelScope.launch {
+            targets.forEach { id ->
+                val path = targetPath ?: (ms.runtimes[id]?.currentFilesPath ?: "/sdcard")
+                val matchId = if (id == sourceVmId) existingId else {
+                    dao.getFilesInPath(id, path).find { it.name == fileName && !it.isDirectory }?.id
+                }
+                repository.saveTextFile(id, path, fileName, content, matchId)
+            }
+            showSnackbar("Saved $fileName" + if (ms.syncAllEnabled && targets.size > 1) " across ${targets.size} devices" else "")
+        }
+    }
+
+    fun multiDeleteFile(sourceVmId: Long, file: VirtualFileEntity) {
+        val targets = targetIdsForAction(sourceVmId)
+        viewModelScope.launch {
+            targets.forEach { id ->
+                if (id == sourceVmId) {
+                    repository.deleteFileOrFolder(file)
+                } else {
+                    dao.getFilesInPath(id, file.parentPath)
+                        .find { it.name == file.name && it.isDirectory == file.isDirectory }
+                        ?.let { repository.deleteFileOrFolder(it) }
+                }
+            }
+            showSnackbar("Deleted ${file.name}")
+        }
+    }
+
+    fun multiClearCache(sourceVmId: Long) {
+        val targets = targetIdsForAction(sourceVmId)
+        viewModelScope.launch {
+            targets.forEach { repository.clearVmCache(it) }
+            showSnackbar("Cleared cache on ${targets.size} device(s)")
+        }
+    }
+
+    fun multiInstallApp(sourceVmId: Long, appId: VirtualAppId) {
+        val targets = targetIdsForAction(sourceVmId)
+        viewModelScope.launch {
+            targets.forEach { id ->
+                uiState.value.devices.find { it.id == id }?.let { repository.installVirtualApp(it, appId) }
+            }
+            showSnackbar("Installed ${VirtualAppCatalog.specFor(appId).name}")
+        }
+    }
+
+    fun multiUninstallApp(sourceVmId: Long, appId: VirtualAppId) {
+        val targets = targetIdsForAction(sourceVmId)
+        viewModelScope.launch {
+            targets.forEach { id ->
+                uiState.value.devices.find { it.id == id }?.let { repository.uninstallVirtualApp(it, appId) }
+            }
+            multiCloseRecentApp(sourceVmId, appId)
+        }
+    }
+
+    fun multiUpdateVm(sourceVmId: Long, updatedFromUi: VirtualDeviceEntity) {
+        val ms = multiSessionFlow.value
+        if (!ms.syncAllEnabled) {
+            updateVm(updatedFromUi)
+            return
+        }
+        val origSource = uiState.value.devices.find { it.id == sourceVmId }
+        viewModelScope.launch {
+            repository.updateVm(updatedFromUi)
+            if (origSource != null) {
+                ms.runningVmIds.filterNot { it == sourceVmId }.forEach { otherId ->
+                    val other = uiState.value.devices.find { it.id == otherId } ?: return@forEach
+                    repository.updateVm(
+                        other.copy(
+                            forceDarkMode = if (updatedFromUi.forceDarkMode != origSource.forceDarkMode) updatedFromUi.forceDarkMode else other.forceDarkMode,
+                            brightnessPercent = if (updatedFromUi.brightnessPercent != origSource.brightnessPercent) updatedFromUi.brightnessPercent else other.brightnessPercent,
+                            wallpaperKey = if (updatedFromUi.wallpaperKey != origSource.wallpaperKey) updatedFromUi.wallpaperKey else other.wallpaperKey,
+                            accentColorKey = if (updatedFromUi.accentColorKey != origSource.accentColorKey) updatedFromUi.accentColorKey else other.accentColorKey,
+                            navStyleKey = if (updatedFromUi.navStyleKey != origSource.navStyleKey) updatedFromUi.navStyleKey else other.navStyleKey,
+                            iconShapeKey = if (updatedFromUi.iconShapeKey != origSource.iconShapeKey) updatedFromUi.iconShapeKey else other.iconShapeKey
+                        )
+                    )
+                }
+            }
+        }
+    }
+
+    fun multiRunTerminalCommand(sourceVmId: Long, rawCommand: String) {
+        val cmd = rawCommand.trim()
+        if (cmd.isEmpty()) return
+        val targets = targetIdsForAction(sourceVmId)
+        targets.forEach { targetId ->
+            executeTerminalOnMultiVm(targetId, cmd)
+        }
+        multiSessionFlow.update { it.copy(masterVmId = sourceVmId) }
+    }
+
+    private fun executeTerminalOnMultiVm(vmId: Long, cmd: String) {
+        val vm = uiState.value.devices.find { it.id == vmId } ?: return
+        val files = uiState.value.multiVmFiles[vmId].orEmpty()
+        val rt = multiSessionFlow.value.runtimes[vmId] ?: return
+        val promptPrefix = if (rt.isSuperuserShell) "${vm.deviceModel.lowercase().replace(" ", "")}:/#" else "${vm.deviceModel.lowercase().replace(" ", "")}:/$"
+
+        if (cmd == "clear") {
+            multiSessionFlow.update { ms ->
+                ms.copy(runtimes = ms.runtimes + (vmId to rt.copy(terminalLines = emptyList())))
+            }
+            return
+        }
+
+        val outputLines = mutableListOf<TerminalLine>()
+        outputLines += TerminalLine("$promptPrefix $cmd", isCommand = true)
+        val parts = cmd.split(Regex("\\s+"))
+        val verb = parts.firstOrNull()?.lowercase() ?: ""
+        val arg1 = parts.getOrNull(1)
+        var nextWorkingDir = rt.terminalWorkingDir
+        var nextSu = rt.isSuperuserShell
+
+        when (verb) {
+            "help" -> {
+                outputLines += TerminalLine("vsh Sync Commands: neofetch, df, free, ls, cd, pwd, mkdir, touch, getprop, pm, su, clear", isAccent = true)
+            }
+            "pwd" -> outputLines += TerminalLine(rt.terminalWorkingDir)
+            "whoami", "id" -> outputLines += TerminalLine(if (rt.isSuperuserShell) "uid=0(root)" else "uid=10148(u0_a148)")
+            "su" -> {
+                if (!vm.virtualRootEnabled) {
+                    outputLines += TerminalLine("su: denied (enable Virtual Root)", isError = true)
+                } else {
+                    nextSu = !rt.isSuperuserShell
+                    outputLines += TerminalLine(if (nextSu) "Root shell (#)" else "User shell ($)", isAccent = true)
+                }
+            }
+            "ls" -> {
+                val target = resolvePath(rt.terminalWorkingDir, arg1)
+                val entries = files.filter { it.parentPath == target }
+                if (entries.isEmpty()) outputLines += TerminalLine("(empty)")
+                else entries.forEach { outputLines += TerminalLine("${if (it.isDirectory) "d" else "-"} ${it.name}", isAccent = it.isDirectory) }
+            }
+            "cd" -> {
+                val target = if (arg1 == null || arg1 == "~") "/sdcard" else resolvePath(rt.terminalWorkingDir, arg1)
+                nextWorkingDir = target
+                outputLines += TerminalLine("-> $target")
+            }
+            "mkdir" -> if (!arg1.isNullOrBlank()) {
+                viewModelScope.launch { repository.createFolder(vmId, rt.terminalWorkingDir, arg1) }
+                outputLines += TerminalLine("Created '$arg1'")
+            }
+            "touch" -> if (!arg1.isNullOrBlank()) {
+                viewModelScope.launch { repository.saveTextFile(vmId, rt.terminalWorkingDir, arg1, "") }
+                outputLines += TerminalLine("Created '$arg1'")
+            }
+            "getprop" -> {
+                outputLines += TerminalLine("[ro.product.brand]: [${vm.manufacturer}]")
+                outputLines += TerminalLine("[ro.product.model]: [${vm.deviceModelCode}]")
+                outputLines += TerminalLine("[ro.build.version.sdk]: [${vm.androidVersionApi}]")
+            }
+            "neofetch" -> {
+                val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
+                outputLines += TerminalLine("${vm.name} · ${vm.manufacturer} ${vm.deviceModel}", isAccent = true)
+                outputLines += TerminalLine("OS: ${ver.label} (${vm.osSkinName}) · ${vm.ramGb}G/${vm.storageQuotaGb}G")
+            }
+            "df" -> outputLines += TerminalLine("/data ${vm.storageQuotaGb}G Virtual Block")
+            "free" -> outputLines += TerminalLine("Mem: ${vm.ramGb * 1024}MB · Used ${rt.liveRamUsedMb}MB")
+            "pm" -> vm.installedPackages.forEach { outputLines += TerminalLine("package:$it") }
+            else -> outputLines += TerminalLine("vsh: $verb (try 'help')", isError = true)
+        }
+
+        multiSessionFlow.update { ms ->
+            val current = ms.runtimes[vmId] ?: rt
+            ms.copy(
+                runtimes = ms.runtimes + (vmId to current.copy(
+                    terminalWorkingDir = nextWorkingDir,
+                    isSuperuserShell = nextSu,
+                    terminalLines = (current.terminalLines + outputLines).takeLast(120)
+                ))
+            )
+        }
+    }
+
+    private fun startMultiTelemetryLoop() {
+        multiTelemetryJob?.cancel()
+        multiTelemetryJob = viewModelScope.launch {
+            while (true) {
+                val ms = multiSessionFlow.value
+                val devs = uiState.value.devices.associateBy { it.id }
+                val updated = ms.runtimes.mapValues { (id, rt) ->
+                    val vm = devs[id] ?: return@mapValues rt
+                    val baseRam = 650 + vm.ramGb * 60 + rt.recentApps.sumOf { VirtualAppCatalog.specFor(it).ramMb }
+                    val cpu = (if (rt.openAppId != null) 24 else 10) + Random.nextInt(0, 10)
+                    rt.copy(
+                        liveCpuLoadPercent = cpu.coerceIn(5, 95),
+                        liveRamUsedMb = baseRam.coerceAtMost(vm.ramGb * 1024),
+                        liveFps = 60
+                    )
+                }
+                multiSessionFlow.update { it.copy(runtimes = updated) }
+                delay(1800L)
+            }
+        }
+    }
+}

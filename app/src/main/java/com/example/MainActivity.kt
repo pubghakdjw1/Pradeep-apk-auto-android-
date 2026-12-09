@@ -1,0 +1,178 @@
+package com.example
+
+import android.os.Bundle
+import androidx.activity.ComponentActivity
+import androidx.activity.compose.setContent
+import androidx.activity.enableEdgeToEdge
+import androidx.compose.animation.Crossfade
+import androidx.compose.foundation.layout.Box
+import androidx.compose.foundation.layout.fillMaxSize
+import androidx.compose.foundation.layout.padding
+import androidx.compose.material3.Scaffold
+import androidx.compose.material3.SnackbarHost
+import androidx.compose.material3.SnackbarHostState
+import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.remember
+import androidx.compose.ui.Modifier
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
+import com.example.ui.screens.HypervisorHomeScreen
+import com.example.ui.screens.MultiVmSessionScreen
+import com.example.ui.screens.VirtualOsShellScreen
+import com.example.ui.screens.VmCustomizerScreen
+import com.example.ui.theme.DroidSpaceTheme
+import com.example.viewmodel.AppScreenRoute
+import com.example.viewmodel.DroidSpaceViewModel
+
+class MainActivity : ComponentActivity() {
+    override fun onCreate(savedInstanceState: Bundle?) {
+        super.onCreate(savedInstanceState)
+        enableEdgeToEdge()
+        setContent {
+            DroidSpaceRoot()
+        }
+    }
+}
+
+@Composable
+fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
+    val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val snackbarHostState = remember { SnackbarHostState() }
+
+    LaunchedEffect(uiState.runtime.snackbarMessage) {
+        val msg = uiState.runtime.snackbarMessage
+        if (msg != null) {
+            snackbarHostState.showSnackbar(msg)
+            viewModel.clearSnackbar()
+        }
+    }
+
+    DroidSpaceTheme(darkTheme = uiState.hostPrefs.hostDarkTheme) {
+        Scaffold(
+            snackbarHost = { SnackbarHost(hostState = snackbarHostState) },
+            contentWindowInsets = androidx.compose.foundation.layout.WindowInsets(0)
+        ) { innerPadding ->
+            Box(
+                modifier = Modifier
+                    .fillMaxSize()
+                    .padding(innerPadding)
+            ) {
+                Crossfade(targetState = uiState.runtime.route, label = "root_route") { route ->
+                    when (route) {
+                        AppScreenRoute.HypervisorHome -> {
+                            HypervisorHomeScreen(
+                                uiState = uiState,
+                                calculateStorage = viewModel::calculateStorageForCard,
+                                onBootVm = viewModel::bootVm,
+                                onQuickLaunchMulti = viewModel::quickLaunchMultiSync,
+                                onBootMultiVms = viewModel::bootMultiVms,
+                                onCustomizeVm = viewModel::openCustomizer,
+                                onCloneVm = viewModel::cloneVm,
+                                onDeleteVm = viewModel::deleteVm,
+                                onCreateVm = viewModel::createNewVm,
+                                onToggleHostDark = viewModel::setHostDarkTheme,
+                                onToggleFastBoot = viewModel::setFastBootEnabled,
+                                onToggleAutoBoot = viewModel::setAutoBootLastVm
+                            )
+                        }
+                        is AppScreenRoute.VmCustomizer -> {
+                            val vm = uiState.activeVm ?: uiState.devices.find { it.id == route.vmId }
+                            if (vm != null) {
+                                VmCustomizerScreen(
+                                    vm = vm,
+                                    storageBreakdown = uiState.storageBreakdown,
+                                    onUpdateVm = viewModel::updateVm,
+                                    onClearCache = viewModel::clearVmCache,
+                                    onBootVm = viewModel::bootVm,
+                                    onBack = viewModel::backToHypervisor
+                                )
+                            }
+                        }
+                        is AppScreenRoute.VirtualOsSession -> {
+                            val vm = uiState.activeVm ?: uiState.devices.find { it.id == route.vmId }
+                            if (vm != null) {
+                                VirtualOsShellScreen(
+                                    vm = vm,
+                                    files = uiState.activeVmFiles,
+                                    storageBreakdown = uiState.storageBreakdown,
+                                    runtime = uiState.runtime,
+                                    onUpdateVm = viewModel::updateVm,
+                                    onClearCache = { viewModel.clearVmCache(vm.id) },
+                                    onUnlockDevice = viewModel::unlockVirtualDevice,
+                                    onLockDevice = viewModel::lockVirtualDevice,
+                                    onToggleQuickSettings = viewModel::toggleQuickSettings,
+                                    onOpenFloatingApp = viewModel::openFloatingApp,
+                                    onCloseFloatingApp = viewModel::closeFloatingApp,
+                                    onExpandFloatingApp = viewModel::expandFloatingApp,
+                                    onLaunchApp = viewModel::launchVirtualApp,
+                                    onVirtualBack = viewModel::virtualBack,
+                                    onVirtualHome = viewModel::virtualHome,
+                                    onToggleRecents = viewModel::toggleRecents,
+                                    onCloseRecentApp = viewModel::closeRecentApp,
+                                    onClearAllRecents = viewModel::clearAllRecentApps,
+                                    onToggleAppDrawer = viewModel::toggleAppDrawer,
+                                    onToggleDeviceFrame = viewModel::toggleDeviceFrame,
+                                    onToggleWifi = viewModel::toggleVirtualWifi,
+                                    onToggleData = viewModel::toggleVirtualData,
+                                    onNavigateFilesPath = viewModel::navigateFilesPath,
+                                    onNavigateFilesUp = viewModel::navigateFilesUp,
+                                    onCreateFolder = viewModel::createVirtualFolder,
+                                    onSaveFile = viewModel::saveVirtualFile,
+                                    onDeleteFile = viewModel::deleteVirtualFile,
+                                    onInstallApp = viewModel::installAppInVm,
+                                    onUninstallApp = viewModel::uninstallAppInVm,
+                                    onRunTerminalCommand = viewModel::executeTerminalCommand,
+                                    onOpenCustomizer = { viewModel.openCustomizer(vm.id) },
+                                    onReboot = viewModel::rebootCurrentVm,
+                                    onPowerOff = viewModel::backToHypervisor,
+                                    onShowMessage = viewModel::showSnackbar
+                                )
+                            }
+                        }
+                        is AppScreenRoute.MultiVmSession -> {
+                            MultiVmSessionScreen(
+                                uiState = uiState,
+                                calculateStorage = viewModel::calculateStorageForCardWithFiles,
+                                syncEvents = viewModel.syncEvents,
+                                onEmitBrowserSync = viewModel::emitBrowserSync,
+                                onBroadcastUrl = viewModel::multiBroadcastUrl,
+                                onToggleSyncAll = viewModel::toggleSyncAll,
+                                onSetFocusedVm = viewModel::setFocusedMultiVm,
+                                onAddVm = viewModel::addVmToMultiSession,
+                                onRemoveVm = viewModel::removeVmFromMultiSession,
+                                onRebootAll = viewModel::rebootAllMultiVms,
+                                onPowerOffAll = viewModel::backToHypervisor,
+                                onUpdateVm = viewModel::multiUpdateVm,
+                                onClearCache = viewModel::multiClearCache,
+                                onLaunchApp = viewModel::multiLaunchApp,
+                                onVirtualBack = viewModel::multiVirtualBack,
+                                onVirtualHome = viewModel::multiVirtualHome,
+                                onToggleRecents = viewModel::multiToggleRecents,
+                                onCloseRecentApp = viewModel::multiCloseRecentApp,
+                                onClearAllRecents = viewModel::multiClearAllRecents,
+                                onToggleAppDrawer = viewModel::multiToggleAppDrawer,
+                                onToggleQuickSettings = viewModel::multiToggleQuickSettings,
+                                onUnlockDevice = viewModel::multiUnlockDevice,
+                                onLockDevice = viewModel::multiLockDevice,
+                                onToggleWifi = viewModel::multiToggleWifi,
+                                onToggleData = viewModel::multiToggleData,
+                                onNavigateFilesPath = viewModel::multiNavigateFilesPath,
+                                onNavigateFilesUp = viewModel::multiNavigateFilesUp,
+                                onCreateFolder = viewModel::multiCreateFolder,
+                                onSaveFile = viewModel::multiSaveFile,
+                                onDeleteFile = viewModel::multiDeleteFile,
+                                onInstallApp = viewModel::multiInstallApp,
+                                onUninstallApp = viewModel::multiUninstallApp,
+                                onRunTerminalCommand = viewModel::multiRunTerminalCommand,
+                                onOpenCustomizer = viewModel::openCustomizer,
+                                onShowMessage = viewModel::showSnackbar
+                            )
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,6 @@
+{
+  "name": "DroidSpace",
+  "description": "Custom Virtual Android Environment & Storage Lab that runs smoothly on any device.",
+  "requestFramePermissions": [],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
