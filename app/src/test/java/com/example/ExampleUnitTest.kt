@@ -5,6 +5,7 @@ import com.example.data.db.VirtualDeviceEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.DeviceBrandCatalog
 import com.example.model.FormFieldCategory
+import com.example.model.IdentityCountry
 import com.example.model.MultiSyncCommand
 import com.example.model.ResolutionPreset
 import com.example.model.SmoothnessMode
@@ -15,6 +16,7 @@ import com.example.model.VirtualAppId
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
 import com.example.ui.virtualapps.buildUserAgent
+import com.example.viewmodel.BrowserTabState
 import com.example.viewmodel.MultiSessionState
 import com.example.viewmodel.RuntimeOsState
 import com.example.viewmodel.WorkerStatus
@@ -246,5 +248,75 @@ class ExampleUnitTest {
         )
         assertNotEquals("ram.sharma101@gmail.com", vm2ForcedUniqueInExactMode)
         assertEquals("priya.patel202@gmail.com", vm2ForcedUniqueInExactMode)
+    }
+
+    @Test
+    fun `every supported country provides at least 100 unique names and localized details`() {
+        IdentityCountry.entries.forEach { country ->
+            val count = VirtualIdentityCatalog.firstNameCountForCountry(country)
+            assertTrue("Expected >= 100 first names for ${country.displayName}, got $count", count >= 100)
+
+            val generated = (1..10).map { offset ->
+                VirtualIdentityCatalog.generateUniquePersona(seedOffset = offset, country = country)
+            }
+            assertTrue(generated.all { it.country == country.displayName })
+            assertTrue(generated.all { it.city.isNotBlank() && it.state.isNotBlank() && it.pinCode.isNotBlank() })
+            assertEquals(10, generated.map { it.email }.toSet().size)
+            assertEquals(10, generated.map { it.phone }.toSet().size)
+        }
+
+        val pkPersona = VirtualIdentityCatalog.generateUniquePersona(country = IdentityCountry.PAKISTAN)
+        assertEquals("Pakistan", pkPersona.country)
+        assertTrue(pkPersona.phone.startsWith("03"))
+    }
+
+    @Test
+    fun `per device clipboard paste prefers target vm own copied text and falls back safely`() {
+        assertEquals(
+            "vm2_temp@10minutemail.com",
+            VirtualIdentityCatalog.resolveClipboardForPaste(
+                targetVmClipboard = "vm2_temp@10minutemail.com",
+                fallbackClipboard = "vm1_temp@10minutemail.com"
+            )
+        )
+        assertEquals(
+            "vm1_temp@10minutemail.com",
+            VirtualIdentityCatalog.resolveClipboardForPaste(
+                targetVmClipboard = "",
+                fallbackClipboard = "vm1_temp@10minutemail.com"
+            )
+        )
+    }
+
+    @Test
+    fun `multi tab state and copy paste sync commands preserve tab ids`() {
+        val tab1 = BrowserTabState(tabId = "tab-1", title = "Signup", url = "https://example.com")
+        val tab2 = BrowserTabState(tabId = "tab-2", title = "10MinMail", url = "https://10minutemail.com")
+        val runtime = RuntimeOsState(
+            selectedVmId = 1L,
+            browserTabs = listOf(tab1, tab2),
+            activeTabId = "tab-2",
+            virtualClipboard = "abc@10minutemail.com"
+        )
+        assertEquals(2, runtime.browserTabs.size)
+        assertEquals("tab-2", runtime.activeTabId)
+        assertEquals("abc@10minutemail.com", runtime.virtualClipboard)
+
+        val openCmd = MultiSyncCommand.OpenBrowserTab(
+            sourceVmId = 1L,
+            tabId = "tab-3",
+            url = "https://temp-mail.org"
+        )
+        assertEquals("tab-3", openCmd.tabId)
+
+        val pasteCmd = MultiSyncCommand.SmartPasteSync(
+            sourceVmId = 1L,
+            selectorHint = "input[name='email']",
+            category = FormFieldCategory.EMAIL,
+            fallbackClipboard = "fallback@mail.com",
+            tabId = "tab-1"
+        )
+        assertEquals("tab-1", pasteCmd.tabId)
+        assertEquals("fallback@mail.com", pasteCmd.fallbackClipboard)
     }
 }

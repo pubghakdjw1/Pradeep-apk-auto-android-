@@ -351,27 +351,32 @@ sealed interface MultiSyncCommand {
     data class NavigateUrl(
         override val sourceVmId: Long,
         val url: String,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class BrowserBack(
         override val sourceVmId: Long,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class BrowserReload(
         override val sourceVmId: Long,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class BrowserWipe(
         override val sourceVmId: Long,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class BrowserScroll(
         override val sourceVmId: Long,
         val fractionY: Float,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -379,6 +384,44 @@ sealed interface MultiSyncCommand {
         override val sourceVmId: Long,
         val normX: Float,
         val normY: Float,
+        val selectorHint: String = "",
+        val tabId: String? = null,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class OpenBrowserTab(
+        override val sourceVmId: Long,
+        val tabId: String,
+        val url: String = "https://duckduckgo.com",
+        val title: String = "New Tab",
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class SwitchBrowserTab(
+        override val sourceVmId: Long,
+        val tabId: String,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class CloseBrowserTab(
+        override val sourceVmId: Long,
+        val tabId: String,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class CopySelection(
+        override val sourceVmId: Long,
+        val tabId: String? = null,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class SmartPasteSync(
+        override val sourceVmId: Long,
+        val selectorHint: String,
+        val category: FormFieldCategory,
+        val fallbackClipboard: String,
+        val pasteSameAsSource: Boolean = false,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -389,12 +432,14 @@ sealed interface MultiSyncCommand {
         val category: FormFieldCategory,
         val rawValue: String,
         val overrideUnique: Boolean? = null,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class SmartAutoFillForm(
         override val sourceVmId: Long,
         val includeFrontVm: Boolean = true,
+        val tabId: String? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 }

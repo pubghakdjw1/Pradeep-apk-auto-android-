@@ -18,10 +18,12 @@ import com.example.model.MultiSyncCommand
 import com.example.model.ResolutionPreset
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
+import org.json.JSONTokener
 import kotlin.math.abs
 
 class WebViewSlotCallbacks {
     var vm: VirtualDeviceEntity? = null
+    var tabId: String = "tab_1"
     var engine: VirtualBrowserEngine = VirtualBrowserEngine.CHROME
     var customUserAgent: String? = null
     var spoofScript: String = ""
@@ -30,13 +32,16 @@ class WebViewSlotCallbacks {
     var syncAllEnabled: Boolean = false
     var suppressScrollUntilMs: Long = 0L
     var onEmitSync: (MultiSyncCommand) -> Unit = {}
-    var onPageLoaded: (String) -> Unit = {}
+    var onPageLoaded: (String, String?) -> Unit = { _, _ -> }
     var onPageError: (String?) -> Unit = {}
     var onProgressChanged: (Int) -> Unit = {}
     var onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit = { _, _, _, _, _ -> }
+    var onWebCopy: (String) -> Unit = {}
 }
 
 class MultiWebViewPool {
+    private data class SlotKey(val vmId: Long, val tabId: String)
+
     private data class Slot(
         val webView: WebView,
         var engine: VirtualBrowserEngine,
@@ -44,21 +49,23 @@ class MultiWebViewPool {
         var lastVmSignature: String
     )
 
-    private val slots = mutableMapOf<Long, Slot>()
+    private val slots = mutableMapOf<SlotKey, Slot>()
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun acquire(
         context: Context,
         vm: VirtualDeviceEntity,
+        tabId: String = "tab_1",
         engine: VirtualBrowserEngine,
         initialUrl: String,
         isSyncSource: Boolean,
         syncAllEnabled: Boolean,
         onEmitSync: (MultiSyncCommand) -> Unit,
-        onPageLoaded: (String) -> Unit,
+        onPageLoaded: (String, String?) -> Unit,
         onPageError: (String?) -> Unit,
         onProgressChanged: (Int) -> Unit,
-        onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit
+        onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit,
+        onWebCopy: (String) -> Unit
     ): WebView {
         val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
         val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
@@ -71,10 +78,12 @@ class MultiWebViewPool {
         }
         val signature = vmFingerprintSignature(vm, engine)
 
-        val existing = slots[vm.id]
+        val key = SlotKey(vm.id, tabId)
+        val existing = slots[key]
         if (existing != null && existing.engine == engine) {
             existing.callbacks.apply {
                 this.vm = vm
+                this.tabId = tabId
                 this.engine = engine
                 this.customUserAgent = customUa
                 this.spoofScript = spoofScript
@@ -86,6 +95,7 @@ class MultiWebViewPool {
                 this.onPageError = onPageError
                 this.onProgressChanged = onProgressChanged
                 this.onFieldEvent = onFieldEvent
+                this.onWebCopy = onWebCopy
             }
             val wv = existing.webView
             (wv.parent as? ViewGroup)?.removeView(wv)
@@ -108,6 +118,7 @@ class MultiWebViewPool {
 
         val cb = WebViewSlotCallbacks().apply {
             this.vm = vm
+            this.tabId = tabId
             this.engine = engine
             this.customUserAgent = customUa
             this.spoofScript = spoofScript
@@ -119,23 +130,34 @@ class MultiWebViewPool {
             this.onPageError = onPageError
             this.onProgressChanged = onProgressChanged
             this.onFieldEvent = onFieldEvent
+            this.onWebCopy = onWebCopy
         }
 
         val wv = createConfiguredWebView(context, cb, initialUrl)
-        slots[vm.id] = Slot(wv, engine, cb, signature)
+        slots[key] = Slot(wv, engine, cb, signature)
         return wv
     }
 
-    fun getWebView(vmId: Long): WebView? = slots[vmId]?.webView
+    fun getWebView(vmId: Long, tabId: String = "tab_1"): WebView? = slots[SlotKey(vmId, tabId)]?.webView
 
-    fun markScrollSuppressed(vmId: Long, untilMs: Long) {
-        slots[vmId]?.callbacks?.suppressScrollUntilMs = untilMs
+    fun markScrollSuppressed(vmId: Long, tabId: String = "tab_1", untilMs: Long) {
+        slots[SlotKey(vmId, tabId)]?.callbacks?.suppressScrollUntilMs = untilMs
     }
 
     fun retainOnly(activeVmIds: Set<Long>) {
-        val toRemove = slots.keys.filterNot { it in activeVmIds }
-        toRemove.forEach { id ->
-            slots.remove(id)?.webView?.let { wv ->
+        val toRemove = slots.keys.filterNot { it.vmId in activeVmIds }
+        toRemove.forEach { key ->
+            slots.remove(key)?.webView?.let { wv ->
+                (wv.parent as? ViewGroup)?.removeView(wv)
+                wv.destroy()
+            }
+        }
+    }
+
+    fun retainOnlyTabs(vmId: Long, activeTabIds: Set<String>) {
+        val toRemove = slots.keys.filter { it.vmId == vmId && it.tabId !in activeTabIds }
+        toRemove.forEach { key ->
+            slots.remove(key)?.webView?.let { wv ->
                 (wv.parent as? ViewGroup)?.removeView(wv)
                 wv.destroy()
             }
@@ -171,9 +193,14 @@ fun createConfiguredWebView(
         settings.userAgentString = cb.customUserAgent
 
         addJavascriptInterface(
-            DroidSpaceFormJsBridge { key, selector, category, typedValue, isInput ->
-                cb.onFieldEvent(key, selector, category, typedValue, isInput)
-            },
+            DroidSpaceFormJsBridge(
+                onFormEventCallback = { key, selector, category, typedValue, isInput ->
+                    cb.onFieldEvent(key, selector, category, typedValue, isInput)
+                },
+                onWebCopyCallback = { copiedText ->
+                    cb.onWebCopy(copiedText)
+                }
+            ),
             "DroidSpaceBridge"
         )
 
@@ -188,13 +215,38 @@ fun createConfiguredWebView(
                     }
                     MotionEvent.ACTION_UP -> {
                         val dt = System.currentTimeMillis() - downTime
-                        if (dt in 10..280 &&
+                        if (dt in 10..320 &&
                             abs(event.x - downX) < touchSlop &&
                             abs(event.y - downY) < touchSlop
                         ) {
                             val nx = (event.x / v.width.toFloat()).coerceIn(0f, 1f)
                             val ny = (event.y / v.height.toFloat()).coerceIn(0f, 1f)
-                            cb.onEmitSync(MultiSyncCommand.BrowserTap(currentVm.id, nx, ny))
+                            val webView = v as? WebView
+                            if (webView != null) {
+                                webView.evaluateJavascript("window.__dsGetSelectorAtPoint ? window.__dsGetSelectorAtPoint($nx, $ny) : ''") { rawSel ->
+                                    val cleanSel = runCatching {
+                                        JSONTokener(rawSel).nextValue()?.toString().orEmpty()
+                                    }.getOrDefault("")
+                                    cb.onEmitSync(
+                                        MultiSyncCommand.BrowserTap(
+                                            sourceVmId = currentVm.id,
+                                            normX = nx,
+                                            normY = ny,
+                                            selectorHint = cleanSel,
+                                            tabId = cb.tabId
+                                        )
+                                    )
+                                }
+                            } else {
+                                cb.onEmitSync(
+                                    MultiSyncCommand.BrowserTap(
+                                        sourceVmId = currentVm.id,
+                                        normX = nx,
+                                        normY = ny,
+                                        tabId = cb.tabId
+                                    )
+                                )
+                            }
                         }
                     }
                 }
@@ -213,7 +265,7 @@ fun createConfiguredWebView(
                 val maxScroll = ((v.contentHeight * v.scale) - v.height).coerceAtLeast(1f)
                 val frac = (scrollY.toFloat() / maxScroll).coerceIn(0f, 1f)
                 lastScrollEmitMs = now
-                cb.onEmitSync(MultiSyncCommand.BrowserScroll(currentVm.id, frac))
+                cb.onEmitSync(MultiSyncCommand.BrowserScroll(currentVm.id, frac, tabId = cb.tabId))
             }
         }
 
@@ -236,7 +288,7 @@ fun createConfiguredWebView(
                 }
                 view?.evaluateJavascript(BrowserFormScripts.buildFormObserverJs(), null)
                 if (!url.isNullOrBlank()) {
-                    cb.onPageLoaded(url)
+                    cb.onPageLoaded(url, view?.title)
                 }
             }
 

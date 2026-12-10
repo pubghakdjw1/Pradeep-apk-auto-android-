@@ -116,6 +116,7 @@ import com.example.data.db.VirtualFileEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.FormFieldCategory
 import com.example.model.IconShapeOption
+import com.example.model.IdentityCountry
 import com.example.model.MultiSyncCommand
 import com.example.model.NavStyleOption
 import com.example.model.SyncInputMode
@@ -181,7 +182,18 @@ fun VirtualOsShellScreen(
     onReboot: () -> Unit,
     onPowerOff: () -> Unit,
     onShowMessage: (String) -> Unit,
-    onShufflePersona: () -> Unit = {}
+    onShufflePersona: () -> Unit = {},
+    syncEvents: SharedFlow<MultiSyncCommand>? = null,
+    onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onWebCopy: (String) -> Unit = {},
+    onTriggerCopyAll: () -> Unit = {},
+    onTriggerPasteAll: (Boolean) -> Unit = {},
+    onSavePassword: (String) -> Unit = {},
+    onOpenTab: (String) -> Unit = {},
+    onSwitchTab: (String) -> Unit = {},
+    onCloseTab: (String) -> Unit = {},
+    onSelectCountry: (IdentityCountry, Boolean) -> Unit = { _, _ -> },
+    onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> }
 ) {
     var showPowerDialog by remember { mutableStateOf(false) }
 
@@ -297,7 +309,18 @@ fun VirtualOsShellScreen(
                                     onRunTerminalCommand = onRunTerminalCommand,
                                     onOpenCustomizer = onOpenCustomizer,
                                     onShowMessage = onShowMessage,
-                                    onShufflePersona = onShufflePersona
+                                    syncEvents = syncEvents,
+                                    onFieldEvent = onFieldEvent,
+                                    onWebCopy = onWebCopy,
+                                    onTriggerCopyAll = onTriggerCopyAll,
+                                    onTriggerPasteAll = onTriggerPasteAll,
+                                    onSavePassword = onSavePassword,
+                                    onOpenTab = onOpenTab,
+                                    onSwitchTab = onSwitchTab,
+                                    onCloseTab = onCloseTab,
+                                    onSelectCountry = onSelectCountry,
+                                    onShufflePersona = onShufflePersona,
+                                    onBrowserLoaded = onBrowserLoaded
                                 )
                             }
 
@@ -965,9 +988,17 @@ internal fun VirtualAppHost(
     onToggleSyncInputMode: () -> Unit = {},
     onToggleActiveFieldUnique: () -> Unit = {},
     onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onWebCopy: (String) -> Unit = {},
+    onTriggerCopyAll: () -> Unit = {},
+    onTriggerPasteAll: (Boolean) -> Unit = {},
+    onSavePassword: (String) -> Unit = {},
+    onOpenTab: (String) -> Unit = {},
+    onSwitchTab: (String) -> Unit = {},
+    onCloseTab: (String) -> Unit = {},
+    onSelectCountry: (IdentityCountry, Boolean) -> Unit = { _, _ -> },
     onTriggerSmartFill: () -> Unit = {},
     onShufflePersona: () -> Unit = {},
-    onBrowserLoaded: (String) -> Unit = {},
+    onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> },
     onBrowserError: (String?) -> Unit = {}
 ) {
     when (appId) {
@@ -1011,6 +1042,10 @@ internal fun VirtualAppHost(
                 onShowMessage = onShowMessage,
                 isMultiInstance = isMultiInstance,
                 initialUrl = runtime.browserUrl,
+                browserTabs = runtime.browserTabs,
+                activeTabId = runtime.activeTabId,
+                virtualClipboard = runtime.virtualClipboard,
+                lastCapturedPassword = runtime.lastCapturedPassword,
                 syncEvents = syncEvents,
                 syncAllEnabled = syncAllEnabled,
                 syncInputMode = syncInputMode,
@@ -1021,6 +1056,14 @@ internal fun VirtualAppHost(
                 onToggleSyncInputMode = onToggleSyncInputMode,
                 onToggleActiveFieldUnique = onToggleActiveFieldUnique,
                 onFieldEvent = onFieldEvent,
+                onWebCopy = onWebCopy,
+                onTriggerCopyAll = onTriggerCopyAll,
+                onTriggerPasteAll = onTriggerPasteAll,
+                onSavePassword = onSavePassword,
+                onOpenTab = onOpenTab,
+                onSwitchTab = onSwitchTab,
+                onCloseTab = onCloseTab,
+                onSelectCountry = onSelectCountry,
                 onTriggerSmartFill = onTriggerSmartFill,
                 onShufflePersona = onShufflePersona,
                 onPageLoaded = onBrowserLoaded,

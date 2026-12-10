@@ -83,6 +83,7 @@ import com.example.model.AccentPaletteOption
 import com.example.model.CpuProfile
 import com.example.model.DeviceBrandCatalog
 import com.example.model.IconShapeOption
+import com.example.model.IdentityCountry
 import com.example.model.NavStyleOption
 import com.example.model.ResolutionPreset
 import com.example.model.SmoothnessMode
@@ -102,7 +103,8 @@ fun VmCustomizerScreen(
     onClearCache: (Long) -> Unit,
     onBootVm: (Long) -> Unit,
     onBack: () -> Unit,
-    onShufflePersona: () -> Unit = {}
+    onShufflePersona: () -> Unit = {},
+    onSelectCountry: (IdentityCountry) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
@@ -222,7 +224,8 @@ fun VmCustomizerScreen(
                             vm = vm,
                             accent = accent,
                             onUpdateVm = onUpdateVm,
-                            onShufflePersona = onShufflePersona
+                            onShufflePersona = onShufflePersona,
+                            onSelectCountry = onSelectCountry
                         )
                     }
                 }
@@ -890,8 +893,10 @@ private fun IdentityCustomizerSection(
     vm: VirtualDeviceEntity,
     accent: Color,
     onUpdateVm: (VirtualDeviceEntity) -> Unit,
-    onShufflePersona: () -> Unit
+    onShufflePersona: () -> Unit,
+    onSelectCountry: (IdentityCountry) -> Unit
 ) {
+    val selectedCountry = IdentityCountry.fromNameOrCode(vm.personaCountry)
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
         CustomizerCard(title = "Pre-Default Auto-Fill Persona") {
             Row(
@@ -906,7 +911,7 @@ private fun IdentityCustomizerSection(
                 ) {
                     Icon(Icons.Default.Person, contentDescription = null, tint = accent)
                     Text(
-                        text = "Unique identity used automatically during Smart Fill & Smart Unique Sync",
+                        text = "100+ country-specific names & details used automatically by Smart Fill & Sync",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -918,6 +923,21 @@ private fun IdentityCustomizerSection(
                     Icon(Icons.Default.Shuffle, contentDescription = "Generate random persona", modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("Shuffle")
+                }
+            }
+
+            Text("Country / Region Preset", style = MaterialTheme.typography.titleMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                IdentityCountry.entries.forEach { country ->
+                    FilterChip(
+                        selected = selectedCountry == country,
+                        onClick = { onSelectCountry(country) },
+                        label = { Text("${country.code} · ${country.displayName}") },
+                        modifier = Modifier.testTag("identity_country_${country.code.lowercase()}")
+                    )
                 }
             }
 

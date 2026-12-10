@@ -88,7 +88,10 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onClearCache = viewModel::clearVmCache,
                                     onBootVm = viewModel::bootVm,
                                     onBack = viewModel::backToHypervisor,
-                                    onShufflePersona = { viewModel.shuffleVmPersona(vm.id) }
+                                    onShufflePersona = { viewModel.shuffleVmPersona(vm.id) },
+                                    onSelectCountry = { country ->
+                                        viewModel.setVmIdentityCountry(vm.id, country, applyToAllRunning = false)
+                                    }
                                 )
                             }
                         }
@@ -130,7 +133,20 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onReboot = viewModel::rebootCurrentVm,
                                     onPowerOff = viewModel::backToHypervisor,
                                     onShowMessage = viewModel::showSnackbar,
-                                    onShufflePersona = { viewModel.shuffleVmPersona(vm.id) }
+                                    onShufflePersona = { viewModel.shuffleVmPersona(vm.id) },
+                                    syncEvents = viewModel.syncEvents,
+                                    onFieldEvent = { key, sel, cat, value, isInput ->
+                                        viewModel.reportActiveBrowserField(vm.id, key, sel, cat, value, isInput)
+                                    },
+                                    onWebCopy = { copied -> viewModel.reportVmWebCopy(vm.id, copied) },
+                                    onTriggerCopyAll = { viewModel.triggerBrowserCopyAll(vm.id) },
+                                    onTriggerPasteAll = { same -> viewModel.triggerSmartPasteAll(vm.id, same) },
+                                    onSavePassword = { pass -> viewModel.saveCapturedPassword(vm.id, pass, applyToAllRunning = false) },
+                                    onOpenTab = { url -> viewModel.openBrowserTab(vm.id, url) },
+                                    onSwitchTab = { tabId -> viewModel.switchBrowserTab(vm.id, tabId) },
+                                    onCloseTab = { tabId -> viewModel.closeBrowserTab(vm.id, tabId) },
+                                    onSelectCountry = { country, _ -> viewModel.setVmIdentityCountry(vm.id, country, applyToAllRunning = false) },
+                                    onBrowserLoaded = { url, tabId, title -> viewModel.reportSingleVmBrowserLoaded(url, tabId, title) }
                                 )
                             }
                         }
@@ -145,6 +161,14 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                 onToggleSyncInputMode = viewModel::toggleSyncInputMode,
                                 onToggleActiveFieldUnique = viewModel::toggleActiveFieldUniqueOverride,
                                 onReportFieldEvent = viewModel::reportActiveBrowserField,
+                                onReportWebCopy = viewModel::reportVmWebCopy,
+                                onTriggerCopyAll = viewModel::triggerBrowserCopyAll,
+                                onTriggerPasteAll = viewModel::triggerSmartPasteAll,
+                                onSavePassword = { id, pass -> viewModel.saveCapturedPassword(id, pass, applyToAllRunning = true) },
+                                onOpenTab = viewModel::openBrowserTab,
+                                onSwitchTab = viewModel::switchBrowserTab,
+                                onCloseTab = viewModel::closeBrowserTab,
+                                onSelectCountry = viewModel::setVmIdentityCountry,
                                 onTriggerSmartAutoFill = viewModel::triggerSmartAutoFillAll,
                                 onShufflePersona = viewModel::shuffleVmPersona,
                                 onSelectFrontVm = viewModel::setFocusedMultiVm,

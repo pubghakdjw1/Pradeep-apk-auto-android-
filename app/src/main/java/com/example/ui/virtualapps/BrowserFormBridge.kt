@@ -14,7 +14,8 @@ class DroidSpaceFormJsBridge(
         category: FormFieldCategory,
         typedValue: String,
         isInputEvent: Boolean
-    ) -> Unit
+    ) -> Unit,
+    private val onWebCopyCallback: (copiedText: String) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -32,6 +33,14 @@ class DroidSpaceFormJsBridge(
         val value = typedValue ?: ""
         mainHandler.post {
             onFormEventCallback(cleanKey, cleanSelector, category, value, isInputEvent)
+        }
+    }
+
+    @JavascriptInterface
+    fun onWebCopy(copiedText: String?) {
+        val clean = copiedText?.trim()?.takeIf { it.isNotEmpty() } ?: return
+        mainHandler.post {
+            onWebCopyCallback(clean)
         }
     }
 }
@@ -88,9 +97,13 @@ object BrowserFormScripts {
             };
 
             const buildSelector = (el) => {
+                if (!el || !el.tagName) return '';
                 if (el.id) return '#' + CSS.escape(el.id);
-                if (el.name) return el.tagName.toLowerCase() + '[name="' + el.name.replace(/"/g, '\\"') + '"]';
-                if (el.placeholder) return el.tagName.toLowerCase() + '[placeholder="' + el.placeholder.replace(/"/g, '\\"') + '"]';
+                if (el.name) return el.tagName.toLowerCase() + '[name="' + String(el.name).replace(/"/g, '\\"') + '"]';
+                if (el.placeholder) return el.tagName.toLowerCase() + '[placeholder="' + String(el.placeholder).replace(/"/g, '\\"') + '"]';
+                if (el.getAttribute && el.getAttribute('aria-label')) {
+                    return el.tagName.toLowerCase() + '[aria-label="' + String(el.getAttribute('aria-label')).replace(/"/g, '\\"') + '"]';
+                }
                 const all = Array.from(document.querySelectorAll(el.tagName));
                 const idx = all.indexOf(el);
                 return el.tagName.toLowerCase() + ':nth-of-type(' + (idx + 1) + ')';
@@ -99,6 +112,138 @@ object BrowserFormScripts {
             window.__dsClassifyField = classifyField;
             window.__dsBuildSelector = buildSelector;
 
+            window.__dsGetSelectorAtPoint = (nx, ny) => {
+                try {
+                    const x = nx * window.innerWidth;
+                    const y = ny * window.innerHeight;
+                    let el = document.elementFromPoint(x, y);
+                    if (!el) return '';
+                    const clickable = el.closest ? el.closest('button, a, [role="button"], input[type="button"], input[type="submit"], [data-clipboard-text]') : null;
+                    if (clickable) el = clickable;
+                    return buildSelector(el);
+                } catch(e) {
+                    return '';
+                }
+            };
+
+            const emitCopy = (text) => {
+                if (!text || !window.DroidSpaceBridge || !window.DroidSpaceBridge.onWebCopy) return;
+                const clean = String(text).trim();
+                if (clean.length > 0) {
+                    window.__dsVirtualClip = clean;
+                    window.DroidSpaceBridge.onWebCopy(clean);
+                }
+            };
+
+            // Intercept Web Clipboard API & execCommand('copy') + copy event (works even on background headless WebViews!)
+            if (!window.__dsClipboardInstalled) {
+                window.__dsClipboardInstalled = true;
+                try {
+                    if (!navigator.clipboard) {
+                        Object.defineProperty(navigator, 'clipboard', {
+                            value: {
+                                writeText: (t) => { emitCopy(t); return Promise.resolve(); },
+                                readText: () => Promise.resolve(window.__dsVirtualClip || '')
+                            },
+                            configurable: true
+                        });
+                    } else {
+                        const origWriteText = navigator.clipboard.writeText ? navigator.clipboard.writeText.bind(navigator.clipboard) : null;
+                        navigator.clipboard.writeText = (t) => {
+                            emitCopy(t);
+                            if (origWriteText) {
+                                return origWriteText(t).catch(() => Promise.resolve());
+                            }
+                            return Promise.resolve();
+                        };
+                        if (navigator.clipboard.readText) {
+                            const origReadText = navigator.clipboard.readText.bind(navigator.clipboard);
+                            navigator.clipboard.readText = () => {
+                                if (window.__dsVirtualClip) return Promise.resolve(window.__dsVirtualClip);
+                                return origReadText().catch(() => '');
+                            };
+                        }
+                    }
+                } catch(e) {}
+
+                try {
+                    const origExec = document.execCommand ? document.execCommand.bind(document) : null;
+                    if (origExec) {
+                        document.execCommand = function(cmd, showUI, val) {
+                            const res = origExec(cmd, showUI, val);
+                            if (String(cmd).toLowerCase() === 'copy') {
+                                setTimeout(() => {
+                                    const sel = window.getSelection ? String(window.getSelection().toString() || '').trim() : '';
+                                    const activeVal = (document.activeElement && document.activeElement.value) ? String(document.activeElement.value).trim() : '';
+                                    emitCopy(sel || activeVal);
+                                }, 15);
+                            }
+                            return res;
+                        };
+                    }
+                } catch(e) {}
+
+                document.addEventListener('copy', (e) => {
+                    try {
+                        let txt = '';
+                        if (e.clipboardData && e.clipboardData.getData) {
+                            txt = e.clipboardData.getData('text/plain') || '';
+                        }
+                        if (!txt && window.getSelection) {
+                            txt = window.getSelection().toString() || '';
+                        }
+                        if (!txt && document.activeElement && document.activeElement.value) {
+                            txt = document.activeElement.value;
+                        }
+                        emitCopy(txt);
+                    } catch(err) {}
+                }, true);
+
+                // Also capture clicks on elements with data-clipboard-text or common Copy buttons
+                document.addEventListener('click', (e) => {
+                    try {
+                        const btn = e.target && e.target.closest ? e.target.closest('[data-clipboard-text], [data-copy], button, a') : e.target;
+                        if (!btn) return;
+                        const attrClip = btn.getAttribute && (btn.getAttribute('data-clipboard-text') || btn.getAttribute('data-copy'));
+                        if (attrClip) {
+                            emitCopy(attrClip);
+                            return;
+                        }
+                        const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
+                        if (txt === 'copy' || txt.includes('copy email') || txt.includes('copy mail') || txt.includes('copy address') || txt.includes('copy code') || txt.includes('copy otp')) {
+                            setTimeout(() => {
+                                const inp = document.querySelector('input[type="email"], input#mail, input[readonly], input[value*="@"]');
+                                if (inp && inp.value && inp.value.includes('@')) {
+                                    emitCopy(inp.value);
+                                }
+                            }, 80);
+                        }
+                    } catch(err) {}
+                }, true);
+            }
+
+            window.__dsCopyCurrentContext = () => {
+                try {
+                    const sel = window.getSelection ? String(window.getSelection().toString() || '').trim() : '';
+                    if (sel) { emitCopy(sel); return; }
+                    const active = document.activeElement || window.__dsLastFocusedEl;
+                    if (active && active.value && String(active.value).trim()) {
+                        emitCopy(String(active.value).trim());
+                        return;
+                    }
+                    const emailInp = document.querySelector('input[type="email"], input#mail, input[readonly][value*="@"], input[value*="@"]');
+                    if (emailInp && emailInp.value && emailInp.value.includes('@')) {
+                        emitCopy(emailInp.value);
+                        return;
+                    }
+                    const bodyText = document.body ? (document.body.innerText || '') : '';
+                    const emailMatch = bodyText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
+                    if (emailMatch && emailMatch[0]) {
+                        emitCopy(emailMatch[0]);
+                    }
+                } catch(e) {}
+            };
+
             let debounceTimer = null;
             const notify = (el, isInput) => {
                 if (!el || !window.DroidSpaceBridge) return;
@@ -106,6 +251,7 @@ object BrowserFormScripts {
                 if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
                 const type = (el.type || '').toLowerCase();
                 if (['hidden', 'submit', 'button', 'reset', 'file'].includes(type)) return;
+                window.__dsLastFocusedEl = el;
                 const selector = buildSelector(el);
                 const cat = classifyField(el);
                 const key = cat + '::' + selector;
@@ -126,14 +272,40 @@ object BrowserFormScripts {
         })();
     """.trimIndent()
 
+    fun buildSmartTapJs(normX: Float, normY: Float, selectorHint: String): String {
+        val safeSelector = JSONObject.quote(selectorHint)
+        return """
+            (function() {
+                try {
+                    let el = null;
+                    const hint = $safeSelector;
+                    if (hint && !hint.includes(':nth-of-type')) {
+                        try { el = document.querySelector(hint); } catch(e) {}
+                    }
+                    if (!el) {
+                        const x = $normX * window.innerWidth;
+                        const y = $normY * window.innerHeight;
+                        el = document.elementFromPoint(x, y);
+                    }
+                    if (el) {
+                        if (el.focus) el.focus();
+                        if (el.click) el.click();
+                    }
+                } catch(e) {}
+            })();
+        """.trimIndent()
+    }
+
     fun buildApplySyncedInputJs(
         selectorHint: String,
         category: FormFieldCategory,
-        valueToApply: String
+        valueToApply: String,
+        highlightHex: String = "#22D3EE"
     ): String {
         val safeSelector = JSONObject.quote(selectorHint)
         val safeCategory = JSONObject.quote(category.name)
         val safeValue = JSONObject.quote(valueToApply)
+        val safeColor = JSONObject.quote(highlightHex)
 
         return """
             (function() {
@@ -153,13 +325,22 @@ object BrowserFormScripts {
                         el.dispatchEvent(new Event('change', { bubbles: true }));
                         try {
                             const prevBorder = el.style.outline;
-                            el.style.outline = '2px solid #22D3EE';
-                            setTimeout(() => { el.style.outline = prevBorder; }, 700);
+                            el.style.outline = '2px solid ' + $safeColor;
+                            setTimeout(() => { el.style.outline = prevBorder; }, 750);
                         } catch(e) {}
                     };
 
                     let el = null;
-                    try { el = document.querySelector($safeSelector); } catch(e) {}
+                    const sel = $safeSelector;
+                    if (sel) {
+                        try { el = document.querySelector(sel); } catch(e) {}
+                    }
+                    if (!el && window.__dsLastFocusedEl && window.__dsLastFocusedEl.isConnected) {
+                        el = window.__dsLastFocusedEl;
+                    }
+                    if (!el && document.activeElement && ['INPUT', 'TEXTAREA', 'SELECT'].includes(document.activeElement.tagName)) {
+                        el = document.activeElement;
+                    }
                     if (!el && window.__dsClassifyField) {
                         const candidates = document.querySelectorAll('input, textarea, select');
                         for (const c of candidates) {
@@ -169,7 +350,11 @@ object BrowserFormScripts {
                             }
                         }
                     }
+                    if (!el) {
+                        el = document.querySelector('input:not([type="hidden"]):not([type="submit"]):not([type="button"]):not([type="checkbox"]):not([type="radio"]), textarea');
+                    }
                     if (el) {
+                        if (el.focus) el.focus();
                         setNativeVal(el, $safeValue);
                     }
                 } finally {

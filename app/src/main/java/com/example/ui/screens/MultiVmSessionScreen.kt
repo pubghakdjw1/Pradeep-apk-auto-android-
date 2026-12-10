@@ -112,9 +112,19 @@ import com.example.viewmodel.RuntimeOsState
 import com.example.viewmodel.WorkerStatus
 import kotlinx.coroutines.flow.SharedFlow
 
+import androidx.compose.foundation.layout.ExperimentalLayoutApi
+import androidx.compose.foundation.layout.FlowRow
+import androidx.compose.material.icons.filled.ContentPaste
+import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.Public
+import androidx.compose.material3.FilterChip
+import com.example.model.IdentityCountry
+import com.example.viewmodel.BrowserTabState
+
 private enum class WorkerFilter { ALL, WORKING, PAUSED, ERROR }
 private enum class StageSplitMode { BALANCED, FOCUS_FRONT, EXPAND_QUEUE }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun MultiVmSessionScreen(
     uiState: DroidSpaceUiState,
@@ -126,6 +136,14 @@ fun MultiVmSessionScreen(
     onToggleSyncInputMode: () -> Unit,
     onToggleActiveFieldUnique: () -> Unit,
     onReportFieldEvent: (Long, String, String, FormFieldCategory, String, Boolean) -> Unit,
+    onReportWebCopy: (Long, String) -> Unit,
+    onTriggerCopyAll: (Long) -> Unit,
+    onTriggerPasteAll: (Long, Boolean) -> Unit,
+    onSavePassword: (Long, String) -> Unit,
+    onOpenTab: (Long, String) -> Unit,
+    onSwitchTab: (Long, String) -> Unit,
+    onCloseTab: (Long, String) -> Unit,
+    onSelectCountry: (Long, IdentityCountry, Boolean) -> Unit,
     onTriggerSmartAutoFill: (Long) -> Unit,
     onShufflePersona: (Long) -> Unit,
     onSelectFrontVm: (Long) -> Unit,
@@ -136,7 +154,7 @@ fun MultiVmSessionScreen(
     onRemoveVm: (Long) -> Unit,
     onRebootAll: () -> Unit,
     onPowerOffAll: () -> Unit,
-    onReportBrowserLoaded: (Long, String) -> Unit,
+    onReportBrowserLoaded: (Long, String, String, String?) -> Unit,
     onReportBrowserError: (Long, String?) -> Unit,
     onUpdateVm: (Long, VirtualDeviceEntity) -> Unit,
     onClearCache: (Long) -> Unit,
@@ -183,6 +201,8 @@ fun MultiVmSessionScreen(
     var workerFilter by remember { mutableStateOf(WorkerFilter.ALL) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showExitDialog by remember { mutableStateOf(false) }
+    var showMasterCountryDialog by remember { mutableStateOf(false) }
+    var showAllVaultDialog by remember { mutableStateOf(false) }
     var masterUrlInput by remember { mutableStateOf("https://mydevice.io") }
 
     val workingCount = runningVms.count {
@@ -226,7 +246,7 @@ fun MultiVmSessionScreen(
             .windowInsetsPadding(WindowInsets.statusBars)
             .windowInsetsPadding(WindowInsets.navigationBars)
     ) {
-        // Live Headless Worker Pool for background active browser VMs
+        // Live Headless Worker Pool for background active browser VMs & all their open tabs
         MultiBackgroundWebViewRunner(
             runningVms = runningVms,
             frontVmId = frontVm?.id,
@@ -236,7 +256,8 @@ fun MultiVmSessionScreen(
             syncEvents = syncEvents,
             webViewPool = webViewPool,
             onBrowserLoaded = onReportBrowserLoaded,
-            onBrowserError = onReportBrowserError
+            onBrowserError = onReportBrowserError,
+            onWebCopy = onReportWebCopy
         )
 
         // Master Multi-Device Header & Sync Bar
@@ -393,11 +414,33 @@ fun MultiVmSessionScreen(
                         label = { Text("All Home", style = MaterialTheme.typography.labelSmall) }
                     )
                     AssistChip(
+                        onClick = { showMasterCountryDialog = true },
+                        leadingIcon = { Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
+                        label = {
+                            val code = IdentityCountry.fromNameOrCode(frontVm?.personaCountry).code
+                            Text("Country: $code", style = MaterialTheme.typography.labelSmall)
+                        },
+                        modifier = Modifier.testTag("master_country_chip")
+                    )
+                    AssistChip(
                         onClick = { onTriggerSmartAutoFill(anchorId) },
                         leadingIcon = { Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF34D399)) },
                         label = { Text("Fill All Forms", style = MaterialTheme.typography.labelSmall) },
                         modifier = Modifier.testTag("master_fill_all_chip")
                     )
+                    AssistChip(
+                        onClick = { onTriggerPasteAll(anchorId, false) },
+                        leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFC4B5FD)) },
+                        label = { Text("Paste Each", style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.testTag("master_paste_each_chip")
+                    )
+                    AssistChip(
+                        onClick = { showAllVaultDialog = true },
+                        leadingIcon = { Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFFBBF24)) },
+                        label = { Text("All Vault", style = MaterialTheme.typography.labelSmall) },
+                        modifier = Modifier.testTag("master_vault_chip")
+                    )
+                    AssistChip(onClick = { onBroadcastUrl("https://10minutemail.com") }, label = { Text("10MinMail", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onBroadcastUrl("https://mydevice.io") }, label = { Text("MyDevice.io", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.BROWSER_CHROME) }, label = { Text("Chrome", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.BROWSER_SAMSUNG) }, label = { Text("Samsung Net", style = MaterialTheme.typography.labelSmall) })
@@ -502,9 +545,17 @@ fun MultiVmSessionScreen(
                         onFieldEvent = { key, sel, cat, valText, isInput ->
                             onReportFieldEvent(frontVm.id, key, sel, cat, valText, isInput)
                         },
+                        onWebCopy = { copied -> onReportWebCopy(frontVm.id, copied) },
+                        onTriggerCopyAll = { onTriggerCopyAll(frontVm.id) },
+                        onTriggerPasteAll = { same -> onTriggerPasteAll(frontVm.id, same) },
+                        onSavePassword = { pass -> onSavePassword(frontVm.id, pass) },
+                        onOpenTab = { url -> onOpenTab(frontVm.id, url) },
+                        onSwitchTab = { tabId -> onSwitchTab(frontVm.id, tabId) },
+                        onCloseTab = { tabId -> onCloseTab(frontVm.id, tabId) },
+                        onSelectCountry = { country, all -> onSelectCountry(frontVm.id, country, all) },
                         onTriggerSmartFill = { onTriggerSmartAutoFill(frontVm.id) },
                         onShufflePersona = { onShufflePersona(frontVm.id) },
-                        onBrowserLoaded = { url -> onReportBrowserLoaded(frontVm.id, url) },
+                        onBrowserLoaded = { url, tabId, title -> onReportBrowserLoaded(frontVm.id, url, tabId, title) },
                         onBrowserError = { err -> onReportBrowserError(frontVm.id, err) },
                         onUpdateVm = { onUpdateVm(frontVm.id, it) },
                         onClearCache = { onClearCache(frontVm.id) },
@@ -641,6 +692,81 @@ fun MultiVmSessionScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showAddDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showMasterCountryDialog) {
+        val anchorId = frontVm?.id ?: runningVms.firstOrNull()?.id ?: 0L
+        val currentCountry = IdentityCountry.fromNameOrCode(frontVm?.personaCountry)
+        AlertDialog(
+            onDismissRequest = { showMasterCountryDialog = false },
+            title = { Text("Country for All ${runningVms.size} Devices") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text(
+                        text = "Updates all active devices with unique country-specific names, addresses, ZIP/PIN & mobile numbers.",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        IdentityCountry.entries.forEach { country ->
+                            FilterChip(
+                                selected = currentCountry == country,
+                                onClick = {
+                                    showMasterCountryDialog = false
+                                    onSelectCountry(anchorId, country, true)
+                                },
+                                label = { Text("${country.code} · ${country.displayName}") }
+                            )
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMasterCountryDialog = false }) { Text("Close") }
+            }
+        )
+    }
+
+    if (showAllVaultDialog) {
+        AlertDialog(
+            onDismissRequest = { showAllVaultDialog = false },
+            title = { Text("All Live Devices Identity & Passwords") },
+            text = {
+                LazyColumn(
+                    modifier = Modifier.height(300.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    itemsIndexed(runningVms, key = { _, d -> d.id }) { idx, dev ->
+                        val rt = ms.runtimes[dev.id]
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Column(modifier = Modifier.padding(8.dp), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text(
+                                    text = "#${idx + 1} ${dev.name} (${dev.personaCountry})",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    fontWeight = FontWeight.Bold
+                                )
+                                Text("${dev.personaFullName} · ${dev.personaPhone}", style = MaterialTheme.typography.labelSmall)
+                                Text("Email: ${dev.personaEmail}", style = MaterialTheme.typography.labelSmall)
+                                Text("Pass: ${dev.personaPassword}", style = MaterialTheme.typography.labelSmall, color = Color(0xFF34D399))
+                                if (!rt?.virtualClipboard.isNullOrBlank()) {
+                                    Text("Clip: ${rt?.virtualClipboard}", style = MaterialTheme.typography.labelSmall, color = Color(0xFFA78BFA))
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showAllVaultDialog = false }) { Text("Close") }
             }
         )
     }
@@ -796,10 +922,12 @@ private fun WorkerQueueRow(
                     )
                 }
 
+                val countryCode = IdentityCountry.fromNameOrCode(vm.personaCountry).code
+                val clipBadge = if (runtime.virtualClipboard.isNotBlank()) " · Clip: ${runtime.virtualClipboard.take(14)}" else ""
                 val statusText = when {
                     runtime.workerError != null -> "ERROR: ${runtime.workerError}"
                     runtime.workerStatus == WorkerStatus.PAUSED -> "Paused (Stopped)"
-                    else -> "${vm.personaFirstName} · ${runtime.workerActivity}"
+                    else -> "$countryCode · ${vm.personaFirstName}$clipBadge · ${runtime.workerActivity}"
                 }
                 Text(
                     text = statusText,
@@ -877,9 +1005,17 @@ private fun FrontDeviceStage(
     onToggleSyncInputMode: () -> Unit,
     onToggleActiveFieldUnique: () -> Unit,
     onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit,
+    onWebCopy: (String) -> Unit,
+    onTriggerCopyAll: () -> Unit,
+    onTriggerPasteAll: (Boolean) -> Unit,
+    onSavePassword: (String) -> Unit,
+    onOpenTab: (String) -> Unit,
+    onSwitchTab: (String) -> Unit,
+    onCloseTab: (String) -> Unit,
+    onSelectCountry: (IdentityCountry, Boolean) -> Unit,
     onTriggerSmartFill: () -> Unit,
     onShufflePersona: () -> Unit,
-    onBrowserLoaded: (String) -> Unit,
+    onBrowserLoaded: (String, String, String?) -> Unit,
     onBrowserError: (String?) -> Unit,
     onUpdateVm: (VirtualDeviceEntity) -> Unit,
     onClearCache: () -> Unit,
@@ -983,6 +1119,14 @@ private fun FrontDeviceStage(
                         onToggleSyncInputMode = onToggleSyncInputMode,
                         onToggleActiveFieldUnique = onToggleActiveFieldUnique,
                         onFieldEvent = onFieldEvent,
+                        onWebCopy = onWebCopy,
+                        onTriggerCopyAll = onTriggerCopyAll,
+                        onTriggerPasteAll = onTriggerPasteAll,
+                        onSavePassword = onSavePassword,
+                        onOpenTab = onOpenTab,
+                        onSwitchTab = onSwitchTab,
+                        onCloseTab = onCloseTab,
+                        onSelectCountry = onSelectCountry,
                         onTriggerSmartFill = onTriggerSmartFill,
                         onShufflePersona = onShufflePersona,
                         onBrowserLoaded = onBrowserLoaded,
@@ -1077,8 +1221,9 @@ private fun MultiBackgroundWebViewRunner(
     syncInputMode: SyncInputMode,
     syncEvents: SharedFlow<MultiSyncCommand>,
     webViewPool: MultiWebViewPool,
-    onBrowserLoaded: (Long, String) -> Unit,
-    onBrowserError: (Long, String?) -> Unit
+    onBrowserLoaded: (Long, String, String, String?) -> Unit,
+    onBrowserError: (Long, String?) -> Unit,
+    onWebCopy: (Long, String) -> Unit
 ) {
     val backgroundBrowserVms = remember(runningVms, frontVmId, runtimes) {
         runningVms.filter { vm ->
@@ -1107,98 +1252,133 @@ private fun MultiBackgroundWebViewRunner(
             val headers = remember(bgVm, ver, engine) {
                 if (!bgVm.browserSpoofEnabled) emptyMap() else buildBrowserClientHints(bgVm, ver, engine)
             }
-            var pendingAutoFill by remember(bgVm.id) { mutableStateOf(false) }
+            val tabs = rt.browserTabs.ifEmpty { listOf(BrowserTabState(url = rt.browserUrl)) }
 
-            key(bgVm.id, engine) {
-                Box(modifier = Modifier.requiredSize(360.dp, 640.dp).alpha(0f)) {
-                    AndroidView(
-                        modifier = Modifier.fillMaxSize(),
-                        factory = { ctx ->
-                            webViewPool.acquire(
-                                context = ctx,
-                                vm = bgVm,
-                                engine = engine,
-                                initialUrl = rt.browserUrl,
-                                isSyncSource = false,
-                                syncAllEnabled = syncAllEnabled,
-                                onEmitSync = {},
-                                onPageLoaded = { loadedUrl ->
-                                    onBrowserLoaded(bgVm.id, loadedUrl)
-                                    if (pendingAutoFill) {
-                                        pendingAutoFill = false
-                                        webViewPool.getWebView(bgVm.id)?.evaluateJavascript(
-                                            BrowserFormScripts.buildSmartAutoFillJs(bgVm),
-                                            null
-                                        )
-                                    }
-                                },
-                                onPageError = { err -> onBrowserError(bgVm.id, err) },
-                                onProgressChanged = {},
-                                onFieldEvent = { _, _, _, _, _ -> }
+            LaunchedEffect(bgVm.id, tabs) {
+                webViewPool.retainOnlyTabs(bgVm.id, tabs.map { it.tabId }.toSet())
+            }
+
+            tabs.forEach { tab ->
+                var pendingAutoFill by remember(bgVm.id, tab.tabId) { mutableStateOf(false) }
+
+                key(bgVm.id, tab.tabId, engine) {
+                    Box(modifier = Modifier.requiredSize(360.dp, 640.dp).alpha(0f)) {
+                        AndroidView(
+                            modifier = Modifier.fillMaxSize(),
+                            factory = { ctx ->
+                                webViewPool.acquire(
+                                    context = ctx,
+                                    vm = bgVm,
+                                    tabId = tab.tabId,
+                                    engine = engine,
+                                    initialUrl = tab.url,
+                                    isSyncSource = false,
+                                    syncAllEnabled = syncAllEnabled,
+                                    onEmitSync = {},
+                                    onPageLoaded = { loadedUrl, title ->
+                                        onBrowserLoaded(bgVm.id, loadedUrl, tab.tabId, title)
+                                        if (pendingAutoFill) {
+                                            pendingAutoFill = false
+                                            webViewPool.getWebView(bgVm.id, tab.tabId)?.evaluateJavascript(
+                                                BrowserFormScripts.buildSmartAutoFillJs(bgVm),
+                                                null
+                                            )
+                                        }
+                                    },
+                                    onPageError = { err -> onBrowserError(bgVm.id, err) },
+                                    onProgressChanged = {},
+                                    onFieldEvent = { _, _, _, _, _ -> },
+                                    onWebCopy = { copied -> onWebCopy(bgVm.id, copied) }
+                                )
+                            }
+                        )
+                    }
+                }
+            }
+
+            LaunchedEffect(syncEvents, bgVm.id, rt.activeTabId, rt.virtualClipboard, syncAllEnabled, syncInputMode) {
+                syncEvents.collect { cmd ->
+                    val targetTab = when (cmd) {
+                        is MultiSyncCommand.NavigateUrl -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.BrowserBack -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.BrowserReload -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.BrowserWipe -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.BrowserScroll -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.BrowserTap -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.CopySelection -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.SmartPasteSync -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.SmartInputSync -> cmd.tabId ?: rt.activeTabId
+                        is MultiSyncCommand.SmartAutoFillForm -> cmd.tabId ?: rt.activeTabId
+                        else -> rt.activeTabId
+                    }
+                    val wv = webViewPool.getWebView(bgVm.id, targetTab) ?: return@collect
+
+                    if (cmd is MultiSyncCommand.SmartAutoFillForm) {
+                        if (cmd.includeFrontVm || cmd.sourceVmId != bgVm.id) {
+                            wv.evaluateJavascript(BrowserFormScripts.buildSmartAutoFillJs(bgVm), null)
+                        }
+                        return@collect
+                    }
+                    if (cmd is MultiSyncCommand.CopySelection) {
+                        if (syncAllEnabled) {
+                            wv.evaluateJavascript("window.__dsCopyCurrentContext && window.__dsCopyCurrentContext();", null)
+                        }
+                        return@collect
+                    }
+                    if (cmd is MultiSyncCommand.SmartPasteSync) {
+                        if (syncAllEnabled && cmd.sourceVmId != bgVm.id) {
+                            val toPaste = if (cmd.pasteSameAsSource) {
+                                cmd.fallbackClipboard
+                            } else {
+                                VirtualIdentityCatalog.resolveClipboardForPaste(rt.virtualClipboard, cmd.fallbackClipboard)
+                            }
+                            wv.evaluateJavascript(
+                                BrowserFormScripts.buildApplySyncedInputJs(cmd.selectorHint, cmd.category, toPaste, "#A78BFA"),
+                                null
                             )
                         }
-                    )
-                }
-
-                LaunchedEffect(syncEvents, bgVm.id, syncAllEnabled, syncInputMode) {
-                    syncEvents.collect { cmd ->
-                        val wv = webViewPool.getWebView(bgVm.id) ?: return@collect
-                        if (cmd is MultiSyncCommand.SmartAutoFillForm) {
-                            if (cmd.includeFrontVm || cmd.sourceVmId != bgVm.id) {
-                                if (wv.progress < 90) pendingAutoFill = true
-                                wv.evaluateJavascript(BrowserFormScripts.buildSmartAutoFillJs(bgVm), null)
-                            }
-                            return@collect
+                        return@collect
+                    }
+                    if (!syncAllEnabled || cmd.sourceVmId == bgVm.id) return@collect
+                    when (cmd) {
+                        is MultiSyncCommand.NavigateUrl -> {
+                            wv.loadUrl(cmd.url, headers)
                         }
-                        if (!syncAllEnabled || cmd.sourceVmId == bgVm.id) return@collect
-                        when (cmd) {
-                            is MultiSyncCommand.NavigateUrl -> {
-                                wv.loadUrl(cmd.url, headers)
-                            }
-                            is MultiSyncCommand.BrowserBack -> if (wv.canGoBack()) wv.goBack()
-                            is MultiSyncCommand.BrowserReload -> wv.reload()
-                            is MultiSyncCommand.BrowserWipe -> {
-                                wv.clearCache(true)
-                                wv.clearHistory()
-                                wv.loadUrl(rt.browserUrl, headers)
-                            }
-                            is MultiSyncCommand.BrowserScroll -> {
-                                webViewPool.markScrollSuppressed(bgVm.id, System.currentTimeMillis() + 350L)
-                                wv.evaluateJavascript(
-                                    "window.scrollTo({ top: Math.max(0, (document.documentElement.scrollHeight - window.innerHeight) * ${cmd.fractionY}), behavior: 'auto' });",
-                                    null
-                                )
-                            }
-                            is MultiSyncCommand.BrowserTap -> {
-                                val js = """
-                                    (function() {
-                                        var x = ${cmd.normX} * window.innerWidth;
-                                        var y = ${cmd.normY} * window.innerHeight;
-                                        var el = document.elementFromPoint(x, y);
-                                        if (el) {
-                                            if (el.focus) el.focus();
-                                            if (el.click) el.click();
-                                        }
-                                    })();
-                                """.trimIndent()
-                                wv.evaluateJavascript(js, null)
-                            }
-                            is MultiSyncCommand.SmartInputSync -> {
-                                val resolvedVal = VirtualIdentityCatalog.resolveSyncedInputValue(
-                                    targetVm = bgVm,
-                                    sourceVmId = cmd.sourceVmId,
-                                    category = cmd.category,
-                                    rawTypedValue = cmd.rawValue,
-                                    syncMode = syncInputMode,
-                                    perFieldUniqueOverride = cmd.overrideUnique
-                                )
-                                wv.evaluateJavascript(
-                                    BrowserFormScripts.buildApplySyncedInputJs(cmd.selectorHint, cmd.category, resolvedVal),
-                                    null
-                                )
-                            }
-                            else -> {}
+                        is MultiSyncCommand.BrowserBack -> if (wv.canGoBack()) wv.goBack()
+                        is MultiSyncCommand.BrowserReload -> wv.reload()
+                        is MultiSyncCommand.BrowserWipe -> {
+                            wv.clearCache(true)
+                            wv.clearHistory()
+                            wv.loadUrl(rt.browserUrl, headers)
                         }
+                        is MultiSyncCommand.BrowserScroll -> {
+                            webViewPool.markScrollSuppressed(bgVm.id, targetTab, System.currentTimeMillis() + 350L)
+                            wv.evaluateJavascript(
+                                "window.scrollTo({ top: Math.max(0, (document.documentElement.scrollHeight - window.innerHeight) * ${cmd.fractionY}), behavior: 'auto' });",
+                                null
+                            )
+                        }
+                        is MultiSyncCommand.BrowserTap -> {
+                            wv.evaluateJavascript(
+                                BrowserFormScripts.buildSmartTapJs(cmd.normX, cmd.normY, cmd.selectorHint),
+                                null
+                            )
+                        }
+                        is MultiSyncCommand.SmartInputSync -> {
+                            val resolvedVal = VirtualIdentityCatalog.resolveSyncedInputValue(
+                                targetVm = bgVm,
+                                sourceVmId = cmd.sourceVmId,
+                                category = cmd.category,
+                                rawTypedValue = cmd.rawValue,
+                                syncMode = syncInputMode,
+                                perFieldUniqueOverride = cmd.overrideUnique
+                            )
+                            wv.evaluateJavascript(
+                                BrowserFormScripts.buildApplySyncedInputJs(cmd.selectorHint, cmd.category, resolvedVal),
+                                null
+                            )
+                        }
+                        else -> {}
                     }
                 }
             }
