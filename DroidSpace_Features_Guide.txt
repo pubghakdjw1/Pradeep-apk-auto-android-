@@ -1,0 +1,230 @@
+======================================================================
+      DROIDSPACE - VIRTUAL ANDROID LAB (COMPLETE FEATURES & GUIDE)
+======================================================================
+
+Namaste! Is guide me aapke DroidSpace app ke saare features, har button
+ka kaam, aur naye Multi-Tab + Copy-Paste + Country Profile system ko
+step-by-step aasaan bhasha me samjhaya gaya hai.
+
+----------------------------------------------------------------------
+1. COPY-PASTE SYSTEM KAISE KAAM KARTA HAI? (STEP-BY-STEP GUIDE)
+----------------------------------------------------------------------
+Maan lijiye aap ek saath 6 ya 8 devices chala rahe hain aur aapko sabhi
+devices me ALAG-ALAG Temp Mail daal kar account banana hai:
+
+STEP 1 -> Multi-Device Session Shuru Karein:
+  - Home screen par "Multi-Device Sync" card me 6x ya 8x chunein aur
+    "Run Devices" dabaein.
+  - Upar green "SYNC ON" aur cyan "UNIQUE" badge ON hona chahiye.
+
+STEP 2 -> Tab 1 me Apni Account Banane Wali Website Kholein:
+  - Upar URL bar me apni signup website dalein (ya Chrome khol kar
+    URL likhein) aur Send dabaein.
+  - Ab sabhi 6/8 devices ke Tab 1 me woh signup page khul gaya hai.
+
+STEP 3 -> Tab 2 me Temp Mail Kholein (+ Tab Se):
+  - Browser ke upar Tabs strip me "+ Tab" button dabaein (ya "10MinMail"
+    chip dabaein).
+  - Sabhi 6/8 devices me Tab 2 khulega aur HAR device ko uska apna
+    ALAG Temp Mail address milega!
+  - Tab 1 ka signup form bina reload huye background me safe rahega.
+
+STEP 4 -> Har Device ka Apna Email Copy Karein:
+  - Tareeka A: Website ke andar wale "Copy" button par tap karein.
+    SYNC ON hone par sabhi 6/8 devices par Copy click hoga aur HAR
+    device apna khud ka alag email apni-apni virtual clipboard me
+    save kar lega (mix nahi hoga!).
+  - Tareeka B: Agar website ka Copy button kaam na kare, to browser bar
+    me neele rang ki "Copy" chip dabaein — yeh sabhi devices se unka
+    email/OTP automatically nikal kar unke alag clipboard me save kar dega.
+  - Worker list me har row ke neeche "Clip: abc@..." likha dikh jayega!
+
+STEP 5 -> Tab 1 par Wapas Aakar "Paste Each" Dabaein:
+  - Upar Tab strip me "1. ..." par tap karke Tab 1 (signup page) par
+    wapas aayein.
+  - Email wale box par ek baar tap karein taaki cursor wahan aa jaye.
+  - Ab upar ya browser bar me purple "Paste Each" chip dabaein!
+  - Jaadu: Device #1 me Device #1 ka email, Device #2 me Device #2 ka
+    email... sabhi 6/8 devices me apna-apna alag Temp Mail paste ho jayega!
+
+STEP 6 -> OTP / Verification Code ke Liye Bhi Same Process:
+  - Account verify karne ke liye Tab 2 (Temp Mail) par jayein ->
+    OTP / link copy karein -> Tab 1 par aakar OTP box me tap karein ->
+    "Paste Each" dabaein! Har device me usi device ka OTP paste hoga.
+
+----------------------------------------------------------------------
+2. SMART FORM FILL, UNIQUE MODE AUR COUNTRY PROFILES (100+ NAMES)
+----------------------------------------------------------------------
+- UNIQUE vs SAME Button (Top Bar):
+  * UNIQUE (Cyan): Jab aap Front Device me Naam, Email, Phone ya Address
+    type karte hain, to baaki devices me SAME copy nahi hota — balki
+    har device apna khud ka realistic Naam/Email/Address type karta hai.
+    Lekin Password aur OTP sabhi me automatically same jata hai!
+  * SAME (Amber): Jab chahiye ki har device me bilkul wahi text type ho
+    (jaise koi fixed referral code ya password), to isse SAME karein.
+  * Per-Field Toggle ("Make Same / Make Unique"): Typing karte waqt
+    neeche green/yellow patti aati hai — aap ek click me kisi ek field
+    ko Unique ya Same badal sakte hain.
+
+- Smart Fill / Fill All Forms (Green Button):
+  * Ek click me sabhi active devices ke poore form bhar deta hai:
+    First Name, Last Name, Username, Email, Phone, Address, City, State,
+    PIN/ZIP, Gender Radio Buttons, Dropdowns (<select>), aur Terms
+    Checkboxes sab automatic fill aur select ho jate hain!
+
+- Country Selector (Country: IN / PK / US / UK / AE / BD / ID):
+  * Browser bar me ya Top Master bar me "Country" chip par tap karein.
+  * Pakistan (PK), India (IN), United States (US), UK, UAE, Bangladesh,
+    aur Indonesia me se koi bhi desh chunein.
+  * Chunte hi sabhi devices me us desh ke 100+ asli naamon, shehron,
+    ZIP/PIN codes, mobile number formats (+92 / +91 / +1...) ke saath-saath
+    us desh ka REAL Timezone, Local Date/Time, Language aur Google Maps
+    GPS Location bhi automatic set ho jata hai!
+
+- Save Pass & Vault (Password Manager):
+  * Jab aap password type karte hain to yellow "Save Pass*" chip par
+    tap karke sabhi live devices ka password database me save kar sakte hain.
+  * "Vault" (browser me) ya "All Vault" (Master bar me) dabane par
+    saare devices ka Naam, Email, Country, Timezone, GPS Location, Phone,
+    Saved Password aur Copied Clipboard ek list me dikh jata hai.
+
+----------------------------------------------------------------------
+3. DROIDSPACE KE SAARE FEATURES AUR UNKA KAAM
+----------------------------------------------------------------------
+1) Hypervisor Home (Main Dashboard):
+   - Unlimited Virtual Android devices banayein, clone karein ya delete karein.
+   - "New OS": Apni pasand ka Brand (Samsung, OnePlus, Vivo, Oppo, Xiaomi,
+     Google Pixel, Realme, Motorola), Android Version (Android 5 se 16),
+     Storage Quota, RAM, CPU Cores, DPI aur Wallpaper customize karein.
+   - "Random OS": Ek tap me turant naya random phone aur profile banayein.
+   - "Instant Boot": Bina boot delay ke seedha VM open karta hai.
+   - "Auto-Boot": App khulte hi pichla device automatic start karta hai.
+
+2) Multi-Device Live Runner (2 se 24 Devices Ek Saath):
+   - Front Stage par ek device bada dikhta hai taaki aaraam se kaam ho.
+   - Neeche Queue List me baaki sabhi devices line-by-line status ke saath
+     dikhte hain: WORKING (Green), PAUSED (Yellow), ERROR (Red).
+   - Eye Icon ya Double-Tap: Kisi bhi device row par Eye icon dabakar
+     ya double-tap karke use turant Front Screen par la kar check karein.
+   - Pause / Resume Button: Kisi bhi ek device ko rokne ya wapas chalane ke liye.
+   - Error Filter & Retry Errors: Agar kisi device me net error aaye to
+     red badge se turant dikhta hai aur "Retry Errors" se reload hota hai.
+
+3) Virtual Android OS Environment:
+   - Poora Android Home Screen, App Drawer, Lock Screen, Quick Settings
+     (Wi-Fi, Data, Dark Mode, Brightness), Recents View aur Floating
+     Mini-Window App support.
+
+4) Multi-Engine Anti-Detect Browser (4 Browsers):
+   - Chrome Mobile, Samsung Internet, Firefox Mobile aur Brave built-in.
+   - Har VM apne Brand, Model Code (e.g. SM-S938B), Android Version, GPU,
+     User-Agent, Country Timezone, Local Date/Time aur GPS ke hisaab se
+     alag digital fingerprint bhejta hai.
+   - Wipe Icon (Broom): Ek tap me Cookies, Cache aur History clear karein.
+   - Multi-Tab Strip: Ek browser ke andar 6 tabs tak open/switch/close karein.
+
+5) Virtual Apps Suite (Har VM me Alag-Alag Sandbox):
+   - Files: Virtual /sdcard storage browser (folders/files banayein).
+   - Terminal (vsh): Linux/Android commands (`neofetch`, `df`, `free`,
+     `ls`, `cd`, `getprop`, `setprop`, `su`, `pm`).
+   - Settings & Customizer: Storage/RAM/Brand/Identity live edit karein.
+   - System Monitor, Notes, Calculator, Clock, Sketch Pad, App Store.
+
+----------------------------------------------------------------------
+4. SMOOTH PERFORMANCE & HANG/FREEZE BACHAV TIPS
+----------------------------------------------------------------------
+- Inactive Tabs Auto-Pause: Jab aap Tab 2 par hote hain, to Tab 1 pause
+  rehta hai aur jab aap background devices chalate hain to heavy videos
+  automatically mute/pause rehte hain taaki phone hang ("isn't responding")
+  na ho.
+- Zyada Heavy Video Pages (jaise YouTube) 8+ devices par ek saath kholne
+  ke bajay pehle zaroori form/mail pages kholein, aur jo device use me na
+  ho use Pause (||) kar dein — app bilkul makkhan ki tarah chalega!
+
+----------------------------------------------------------------------
+5. EXACT TAP POSITION & ANTI-LOAD RANDOM INTERVAL (SERVER-SAFE SYNC)
+----------------------------------------------------------------------
+- 1:1 Exact Viewport & Smart DOM Tap Matching:
+  * Background ke sabhi devices automatically aapke Front screen ke bilkul
+    same size par run hote hain aur click karte waqt DOM Path + Button
+    Text + Selector + Coordinates sab check karke bilkul sahi jagah tap
+    karte hain.
+
+- Random Interval Gap (Server Load / Ban se Bachne ke Liye):
+  * Top Master Bar me "UNIQUE / SAME" ke bagal me Purple Clock pill
+    ("2-4s Gap", "2-10s Gap", "5-15s Gap", ya "0s Sync") diya gaya hai.
+  * Jab aap Front device par kisi button par tap karte hain ya form fill
+    karte hain, to har background device apna ALAG random second wait
+    karke step-by-step wahi kaam karta hai — sab ek millisecond me server
+    par ek saath hit nahi karte!
+  * Har device apni exact sequence (Step 1 -> Step 2 -> Step 3) follow
+    karta hai aur Worker List me "Wait 3.4s · Tap" live dikhata hai.
+
+----------------------------------------------------------------------
+6. COUNTRY TIMEZONE, LOCAL DATE/TIME & GOOGLE MAPS GPS LOCATION
+----------------------------------------------------------------------
+- Virtual OS Status Bar, Home Clock Widget aur Virtual Clock App sabhi
+  chune huye desh ke hisaab se us desh ka asli Local Time aur Date
+  dikhate hain (jaise US ke liye America/New_York UTC-5, Pakistan ke liye
+  Asia/Karachi UTC+5, India ke liye Asia/Kolkata UTC+5:30).
+- Browser me `Intl.DateTimeFormat`, `Date.getTimezoneOffset()`,
+  `Date.toString()`, `navigator.language`, `Accept-Language` header aur
+  HTML5 `navigator.geolocation` sabhi chune huye shehar aur desh ke
+  coordinates par auto-sync rehte hain (aur har VM ko halka alag micro-GPS
+  pin milta hai).
+- Browser strip aur Top Master Bar me "Google Maps" button dabane par
+  Google Maps seedha chune huye desh/shehar par open hota hai aur live
+  location permission grant karke usi desh ka GPS pin dikhata hai.
+
+----------------------------------------------------------------------
+7. NAYE PRO FEATURES AUR BUG FIXES (LATEST UPDATE)
+----------------------------------------------------------------------
+1) Hang / Freeze ("DroidSpace isn't responding") Fixed:
+   - Background devices ab keval apna active tab hi UI me mount karte
+     hain, unnecessary power loops band kar diye gaye hain, aur background
+     video playback muted/paused rehta hai taaki 6-24 devices par bhi
+     app bilkul smooth chale.
+
+2) Per-VM Isolated Storage & Deep Anti-Detect Browser:
+   - Har virtual device ke paas apna alag `ds_vm_<id>` localStorage &
+     sessionStorage partition hai — ek device ka Wipe karne par baaki
+     devices ka data safe rehta hai.
+   - Har VM ke liye alag Canvas micro-noise, AudioContext jitter, Battery
+     API (`navigator.getBattery`), Network connection metrics, aur
+     WebRTC local IP leak guard automatic active rehta hai.
+
+3) Manual Dropdown / Checkbox / Enter Submit Sync:
+   - Jab aap Sync ON me kisi site ka Dropdown (<select>), Checkbox, Radio
+     button ya Keyboard Enter / Submit dabate hain, to baaki sabhi devices
+     bhi apni random delay queue ke saath wahi step mirror karte hain.
+
+4) One-Tap "Grab OTP" & Quick Top/Bottom Scroll:
+   - Temp Mail ya verification email khulne par "Grab OTP" chip dabaein —
+     har device apne page se apna 4-8 digit OTP seedha apni alag
+     clipboard me extract kar lega, fir signup page par "Paste Each"
+     dabakar har device me uska alag OTP paste kar dein.
+   - Browser bar me ↑ / ↓ buttons se long forms ke top/bottom par ek
+     tap me pahunch sakte hain (Sync ON me sab ek saath scroll honge).
+
+5) Desktop / Mobile Site Mode Toggle:
+   - Browser strip me "Mobile / Desktop" chip dabakar sabhi devices par
+     1366x768 Linux Desktop view & Client Hints (`Sec-CH-UA-Mobile: ?0`)
+     instant ON/OFF kar sakte hain.
+
+6) Mix Different Countries & Per-Country Google Maps:
+   - Master "Country" dialog me "Mix Different Countries" chunte hi har
+     device alag desh (IN, PK, US, UK, AE, BD, ID) + apna Timezone +
+     apna GPS le leta hai. "Google Maps" chip har device par usi ke
+     chune huye desh ka GPS pin kholta hai.
+
+7) Batch Vault Export ("Copy All" + "Save .TXT") & Customizer Back Fix:
+   - "All Vault" dialog me "Copy All" aur "Save .TXT" buttons se sabhi
+     live devices ke Name, Email, Country, Timezone, GPS, Clipboard/OTP
+     aur Password ek saath clipboard ya `/sdcard/Documents` file me save
+     ho jate hain.
+   - Live multi-VM ya single-VM session se Lab Customizer kholne par Back
+     dabane se session band nahi hoga — seedha wapas live session me
+     aayenge. Terminal (`vsh`) me ab `date`, `location` aur timezone
+     `getprop` keys bhi available hain.
+======================================================================
+

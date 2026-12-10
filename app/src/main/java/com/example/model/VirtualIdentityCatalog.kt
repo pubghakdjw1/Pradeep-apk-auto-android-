@@ -39,15 +39,18 @@ enum class FormFieldCategory(
 enum class IdentityCountry(
     val code: String,
     val displayName: String,
-    val phoneDialPrefix: String
+    val phoneDialPrefix: String,
+    val defaultTimeZoneId: String,
+    val jsLocaleTag: String,
+    val acceptLanguageHeader: String
 ) {
-    INDIA("IN", "India", "+91"),
-    PAKISTAN("PK", "Pakistan", "+92"),
-    UNITED_STATES("US", "United States", "+1"),
-    UNITED_KINGDOM("UK", "United Kingdom", "+44"),
-    UAE("AE", "United Arab Emirates", "+971"),
-    BANGLADESH("BD", "Bangladesh", "+880"),
-    INDONESIA("ID", "Indonesia", "+62");
+    INDIA("IN", "India", "+91", "Asia/Kolkata", "en-IN", "en-IN,en-US;q=0.9,en;q=0.8"),
+    PAKISTAN("PK", "Pakistan", "+92", "Asia/Karachi", "en-PK", "en-PK,en-GB;q=0.9,en;q=0.8"),
+    UNITED_STATES("US", "United States", "+1", "America/New_York", "en-US", "en-US,en;q=0.9"),
+    UNITED_KINGDOM("UK", "United Kingdom", "+44", "Europe/London", "en-GB", "en-GB,en-US;q=0.9,en;q=0.8"),
+    UAE("AE", "United Arab Emirates", "+971", "Asia/Dubai", "en-AE", "en-AE,ar-AE;q=0.9,en;q=0.8"),
+    BANGLADESH("BD", "Bangladesh", "+880", "Asia/Dhaka", "en-BD", "en-BD,bn-BD;q=0.9,en;q=0.8"),
+    INDONESIA("ID", "Indonesia", "+62", "Asia/Jakarta", "id-ID", "id-ID,en-US;q=0.9,en;q=0.8");
 
     companion object {
         fun fromNameOrCode(raw: String?): IdentityCountry {
@@ -70,6 +73,28 @@ enum class IdentityCountry(
     }
 }
 
+data class VirtualGeoTimezoneProfile(
+    val country: IdentityCountry,
+    val city: String,
+    val state: String,
+    val timeZoneId: String,
+    val utcOffsetMinutes: Int,
+    val jsLocaleTag: String,
+    val acceptLanguageHeader: String,
+    val latitude: Double,
+    val longitude: Double
+) {
+    val gmtLabel: String
+        get() {
+            val sign = if (utcOffsetMinutes >= 0) "+" else "-"
+            val absMin = kotlin.math.abs(utcOffsetMinutes)
+            val hrs = absMin / 60
+            val mins = absMin % 60
+            return if (mins == 0) "UTC$sign$hrs"
+            else String.format(java.util.Locale.US, "UTC%s%d:%02d", sign, hrs, mins)
+        }
+}
+
 data class VirtualPersona(
     val firstName: String,
     val lastName: String,
@@ -90,7 +115,10 @@ private data class CityLocaleSeed(
     val city: String,
     val state: String,
     val pinGenerator: () -> String,
-    val streets: List<String>
+    val streets: List<String>,
+    val latitude: Double,
+    val longitude: Double,
+    val timeZoneId: String
 )
 
 private data class CountryLocaleData(
@@ -135,16 +163,16 @@ object VirtualIdentityCatalog {
             "Sood", "Khanna", "Bhatia", "Dubey", "Shukla", "Choudhary", "Jain", "Rawat"
         ),
         cities = listOf(
-            CityLocaleSeed("Bengaluru", "Karnataka", { (560001 + Random.nextInt(1, 95)).toString() }, listOf("MG Road", "100 Feet Rd, Indiranagar", "12th Main, Koramangala", "Whitefield Main Rd")),
-            CityLocaleSeed("Mumbai", "Maharashtra", { (400001 + Random.nextInt(1, 95)).toString() }, listOf("Linking Rd, Bandra", "SV Road, Andheri West", "Marine Drive", "Powai Lake Rd")),
-            CityLocaleSeed("New Delhi", "Delhi", { (110001 + Random.nextInt(1, 95)).toString() }, listOf("Connaught Place", "Saket District Centre", "Lajpat Nagar II", "Rajouri Garden")),
-            CityLocaleSeed("Pune", "Maharashtra", { (411001 + Random.nextInt(1, 60)).toString() }, listOf("FC Road", "Baner High Street", "Koregaon Park Lane 5", "Viman Nagar")),
-            CityLocaleSeed("Hyderabad", "Telangana", { (500001 + Random.nextInt(1, 85)).toString() }, listOf("Banjara Hills Rd 12", "HITEC City Main", "Jubilee Hills", "Madhapur")),
-            CityLocaleSeed("Jaipur", "Rajasthan", { (302001 + Random.nextInt(1, 45)).toString() }, listOf("MI Road", "Malviya Nagar", "Vaishali Nagar", "C-Scheme")),
-            CityLocaleSeed("Ahmedabad", "Gujarat", { (380001 + Random.nextInt(1, 65)).toString() }, listOf("SG Highway", "CG Road", "Satellite Rd", "Prahlad Nagar")),
-            CityLocaleSeed("Chennai", "Tamil Nadu", { (600001 + Random.nextInt(1, 95)).toString() }, listOf("Anna Salai", "T Nagar", "Adyar Main Rd", "Velachery Bypass")),
-            CityLocaleSeed("Kolkata", "West Bengal", { (700001 + Random.nextInt(1, 95)).toString() }, listOf("Park Street", "Salt Lake Sector V", "Ballygunge", "New Town")),
-            CityLocaleSeed("Lucknow", "Uttar Pradesh", { (226001 + Random.nextInt(1, 35)).toString() }, listOf("Hazratganj", "Gomti Nagar", "Aliganj", "Indira Nagar"))
+            CityLocaleSeed("Bengaluru", "Karnataka", { (560001 + Random.nextInt(1, 95)).toString() }, listOf("MG Road", "100 Feet Rd, Indiranagar", "12th Main, Koramangala", "Whitefield Main Rd"), 12.9716, 77.5946, "Asia/Kolkata"),
+            CityLocaleSeed("Mumbai", "Maharashtra", { (400001 + Random.nextInt(1, 95)).toString() }, listOf("Linking Rd, Bandra", "SV Road, Andheri West", "Marine Drive", "Powai Lake Rd"), 19.0760, 72.8777, "Asia/Kolkata"),
+            CityLocaleSeed("New Delhi", "Delhi", { (110001 + Random.nextInt(1, 95)).toString() }, listOf("Connaught Place", "Saket District Centre", "Lajpat Nagar II", "Rajouri Garden"), 28.6139, 77.2090, "Asia/Kolkata"),
+            CityLocaleSeed("Pune", "Maharashtra", { (411001 + Random.nextInt(1, 60)).toString() }, listOf("FC Road", "Baner High Street", "Koregaon Park Lane 5", "Viman Nagar"), 18.5204, 73.8567, "Asia/Kolkata"),
+            CityLocaleSeed("Hyderabad", "Telangana", { (500001 + Random.nextInt(1, 85)).toString() }, listOf("Banjara Hills Rd 12", "HITEC City Main", "Jubilee Hills", "Madhapur"), 17.3850, 78.4867, "Asia/Kolkata"),
+            CityLocaleSeed("Jaipur", "Rajasthan", { (302001 + Random.nextInt(1, 45)).toString() }, listOf("MI Road", "Malviya Nagar", "Vaishali Nagar", "C-Scheme"), 26.9124, 75.7873, "Asia/Kolkata"),
+            CityLocaleSeed("Ahmedabad", "Gujarat", { (380001 + Random.nextInt(1, 65)).toString() }, listOf("SG Highway", "CG Road", "Satellite Rd", "Prahlad Nagar"), 23.0225, 72.5714, "Asia/Kolkata"),
+            CityLocaleSeed("Chennai", "Tamil Nadu", { (600001 + Random.nextInt(1, 95)).toString() }, listOf("Anna Salai", "T Nagar", "Adyar Main Rd", "Velachery Bypass"), 13.0827, 80.2707, "Asia/Kolkata"),
+            CityLocaleSeed("Kolkata", "West Bengal", { (700001 + Random.nextInt(1, 95)).toString() }, listOf("Park Street", "Salt Lake Sector V", "Ballygunge", "New Town"), 22.5726, 88.3639, "Asia/Kolkata"),
+            CityLocaleSeed("Lucknow", "Uttar Pradesh", { (226001 + Random.nextInt(1, 35)).toString() }, listOf("Hazratganj", "Gomti Nagar", "Aliganj", "Indira Nagar"), 26.8467, 80.9462, "Asia/Kolkata")
         ),
         phoneGenerator = {
             val prefix = listOf("98", "97", "96", "91", "88", "87", "81", "79", "70", "93").random()
@@ -181,14 +209,14 @@ object VirtualIdentityCatalog {
             "Shah", "Bukhari", "Kazmi", "Gondal", "Rana", "Akhtar", "Saleem", "Yousaf"
         ),
         cities = listOf(
-            CityLocaleSeed("Lahore", "Punjab", { (54000 + Random.nextInt(1, 900)).toString() }, listOf("Mall Road", "MM Alam Rd, Gulberg III", "DHA Phase 5 Main Blvd", "Model Town Link Rd")),
-            CityLocaleSeed("Karachi", "Sindh", { (75000 + Random.nextInt(1, 900)).toString() }, listOf("Shahrah-e-Faisal", "Clifton Block 5", "Gulshan-e-Iqbal Block 13", "Tariq Road, PECHS")),
-            CityLocaleSeed("Islamabad", "Islamabad Capital", { (44000 + Random.nextInt(1, 500)).toString() }, listOf("Jinnah Avenue, Blue Area", "Sector F-10 Markaz", "Sector G-11/3", "Margalla Road F-7")),
-            CityLocaleSeed("Rawalpindi", "Punjab", { (46000 + Random.nextInt(1, 400)).toString() }, listOf("Murree Road", "Bahria Town Phase 7", "Chaklala Scheme III", "Saddar Bank Rd")),
-            CityLocaleSeed("Faisalabad", "Punjab", { (38000 + Random.nextInt(1, 300)).toString() }, listOf("D Ground, Peoples Colony", "Canal Road", "Susan Road, Madina Town", "Kohinoor City")),
-            CityLocaleSeed("Multan", "Punjab", { (60000 + Random.nextInt(1, 300)).toString() }, listOf("Bosan Road", "Gulgasht Colony", "Cantt Abdali Rd", "Model Town Block B")),
-            CityLocaleSeed("Peshawar", "Khyber Pakhtunkhwa", { (25000 + Random.nextInt(1, 300)).toString() }, listOf("University Road", "Hayatabad Phase 4", "Saddar Road", "Tehkal Payan")),
-            CityLocaleSeed("Quetta", "Balochistan", { (87300 + Random.nextInt(1, 150)).toString() }, listOf("Jinnah Road", "Zarghoon Road", "Model Town", "Satellite Town"))
+            CityLocaleSeed("Lahore", "Punjab", { (54000 + Random.nextInt(1, 900)).toString() }, listOf("Mall Road", "MM Alam Rd, Gulberg III", "DHA Phase 5 Main Blvd", "Model Town Link Rd"), 31.5204, 74.3587, "Asia/Karachi"),
+            CityLocaleSeed("Karachi", "Sindh", { (75000 + Random.nextInt(1, 900)).toString() }, listOf("Shahrah-e-Faisal", "Clifton Block 5", "Gulshan-e-Iqbal Block 13", "Tariq Road, PECHS"), 24.8607, 67.0011, "Asia/Karachi"),
+            CityLocaleSeed("Islamabad", "Islamabad Capital", { (44000 + Random.nextInt(1, 500)).toString() }, listOf("Jinnah Avenue, Blue Area", "Sector F-10 Markaz", "Sector G-11/3", "Margalla Road F-7"), 33.6844, 73.0479, "Asia/Karachi"),
+            CityLocaleSeed("Rawalpindi", "Punjab", { (46000 + Random.nextInt(1, 400)).toString() }, listOf("Murree Road", "Bahria Town Phase 7", "Chaklala Scheme III", "Saddar Bank Rd"), 33.5651, 73.0169, "Asia/Karachi"),
+            CityLocaleSeed("Faisalabad", "Punjab", { (38000 + Random.nextInt(1, 300)).toString() }, listOf("D Ground, Peoples Colony", "Canal Road", "Susan Road, Madina Town", "Kohinoor City"), 31.4504, 73.1350, "Asia/Karachi"),
+            CityLocaleSeed("Multan", "Punjab", { (60000 + Random.nextInt(1, 300)).toString() }, listOf("Bosan Road", "Gulgasht Colony", "Cantt Abdali Rd", "Model Town Block B"), 30.1575, 71.5249, "Asia/Karachi"),
+            CityLocaleSeed("Peshawar", "Khyber Pakhtunkhwa", { (25000 + Random.nextInt(1, 300)).toString() }, listOf("University Road", "Hayatabad Phase 4", "Saddar Road", "Tehkal Payan"), 34.0151, 71.5249, "Asia/Karachi"),
+            CityLocaleSeed("Quetta", "Balochistan", { (87300 + Random.nextInt(1, 150)).toString() }, listOf("Jinnah Road", "Zarghoon Road", "Model Town", "Satellite Town"), 30.1798, 66.9750, "Asia/Karachi")
         ),
         phoneGenerator = {
             val prefix = listOf("0300", "0301", "0302", "0312", "0313", "0321", "0333", "0334", "0345", "0346").random()
@@ -225,12 +253,12 @@ object VirtualIdentityCatalog {
             "Allen", "King", "Wright", "Scott", "Torres", "Nguyen", "Hill", "Adams"
         ),
         cities = listOf(
-            CityLocaleSeed("Austin", "Texas", { (78701 + Random.nextInt(1, 58)).toString() }, listOf("Congress Ave", "South Lamar Blvd", "Burnet Rd", "E 6th Street")),
-            CityLocaleSeed("New York", "New York", { (10001 + Random.nextInt(1, 80)).toString() }, listOf("Lexington Ave", "Broadway", "5th Ave", "Madison Ave")),
-            CityLocaleSeed("Chicago", "Illinois", { (60601 + Random.nextInt(1, 60)).toString() }, listOf("Michigan Ave", "N Clark St", "W Fullerton Ave", "S Halsted St")),
-            CityLocaleSeed("Seattle", "Washington", { (98101 + Random.nextInt(1, 45)).toString() }, listOf("Pike St", "Ballard Ave NW", "Rainier Ave S", "Queen Anne Ave N")),
-            CityLocaleSeed("San Diego", "California", { (92101 + Random.nextInt(1, 45)).toString() }, listOf("Market St", "El Cajon Blvd", "Garnet Ave", "University Ave")),
-            CityLocaleSeed("Miami", "Florida", { (33101 + Random.nextInt(1, 60)).toString() }, listOf("Brickell Ave", "Biscayne Blvd", "Coral Way", "Collins Ave"))
+            CityLocaleSeed("Austin", "Texas", { (78701 + Random.nextInt(1, 58)).toString() }, listOf("Congress Ave", "South Lamar Blvd", "Burnet Rd", "E 6th Street"), 30.2672, -97.7431, "America/Chicago"),
+            CityLocaleSeed("New York", "New York", { (10001 + Random.nextInt(1, 80)).toString() }, listOf("Lexington Ave", "Broadway", "5th Ave", "Madison Ave"), 40.7128, -74.0060, "America/New_York"),
+            CityLocaleSeed("Chicago", "Illinois", { (60601 + Random.nextInt(1, 60)).toString() }, listOf("Michigan Ave", "N Clark St", "W Fullerton Ave", "S Halsted St"), 41.8781, -87.6298, "America/Chicago"),
+            CityLocaleSeed("Seattle", "Washington", { (98101 + Random.nextInt(1, 45)).toString() }, listOf("Pike St", "Ballard Ave NW", "Rainier Ave S", "Queen Anne Ave N"), 47.6062, -122.3321, "America/Los_Angeles"),
+            CityLocaleSeed("San Diego", "California", { (92101 + Random.nextInt(1, 45)).toString() }, listOf("Market St", "El Cajon Blvd", "Garnet Ave", "University Ave"), 32.7157, -117.1611, "America/Los_Angeles"),
+            CityLocaleSeed("Miami", "Florida", { (33101 + Random.nextInt(1, 60)).toString() }, listOf("Brickell Ave", "Biscayne Blvd", "Coral Way", "Collins Ave"), 25.7617, -80.1918, "America/New_York")
         ),
         phoneGenerator = {
             val area = listOf("212", "312", "415", "512", "646", "305", "206", "617").random()
@@ -267,11 +295,11 @@ object VirtualIdentityCatalog {
             "Moore", "Clark", "Harrison", "Scott", "Young", "Morris", "Hall", "Ward"
         ),
         cities = listOf(
-            CityLocaleSeed("London", "Greater London", { listOf("SW1A 1AA", "E1 6AN", "W1D 3QU", "NW1 5DB", "SE1 9SG").random() }, listOf("Baker Street", "Oxford Street", "Kingsway", "Bishopsgate")),
-            CityLocaleSeed("Manchester", "Greater Manchester", { "M${Random.nextInt(1, 20)} ${Random.nextInt(1, 9)}AB" }, listOf("Deansgate", "Oxford Road", "Market Street", "Portland Street")),
-            CityLocaleSeed("Birmingham", "West Midlands", { "B${Random.nextInt(1, 18)} ${Random.nextInt(1, 9)}CD" }, listOf("New Street", "Broad Street", "Colmore Row", "Corporation St")),
-            CityLocaleSeed("Leeds", "West Yorkshire", { "LS${Random.nextInt(1, 15)} ${Random.nextInt(1, 9)}EF" }, listOf("Briggate", "The Headrow", "Park Row", "Wellington Street")),
-            CityLocaleSeed("Edinburgh", "Scotland", { "EH${Random.nextInt(1, 14)} ${Random.nextInt(1, 9)}GH" }, listOf("Princes Street", "George Street", "Royal Mile", "Lothian Road"))
+            CityLocaleSeed("London", "Greater London", { listOf("SW1A 1AA", "E1 6AN", "W1D 3QU", "NW1 5DB", "SE1 9SG").random() }, listOf("Baker Street", "Oxford Street", "Kingsway", "Bishopsgate"), 51.5074, -0.1278, "Europe/London"),
+            CityLocaleSeed("Manchester", "Greater Manchester", { "M${Random.nextInt(1, 20)} ${Random.nextInt(1, 9)}AB" }, listOf("Deansgate", "Oxford Road", "Market Street", "Portland Street"), 53.4808, -2.2426, "Europe/London"),
+            CityLocaleSeed("Birmingham", "West Midlands", { "B${Random.nextInt(1, 18)} ${Random.nextInt(1, 9)}CD" }, listOf("New Street", "Broad Street", "Colmore Row", "Corporation St"), 52.4862, -1.8904, "Europe/London"),
+            CityLocaleSeed("Leeds", "West Yorkshire", { "LS${Random.nextInt(1, 15)} ${Random.nextInt(1, 9)}EF" }, listOf("Briggate", "The Headrow", "Park Row", "Wellington Street"), 53.8008, -1.5491, "Europe/London"),
+            CityLocaleSeed("Edinburgh", "Scotland", { "EH${Random.nextInt(1, 14)} ${Random.nextInt(1, 9)}GH" }, listOf("Princes Street", "George Street", "Royal Mile", "Lothian Road"), 55.9533, -3.1883, "Europe/London")
         ),
         phoneGenerator = {
             "07${Random.nextInt(400, 999)}${Random.nextInt(100000, 999999)}"
@@ -307,10 +335,10 @@ object VirtualIdentityCatalog {
             "Farah", "Darwish", "Nassar", "Barakat", "Saleh", "Hamdan", "Tawfiq", "Zahrani"
         ),
         cities = listOf(
-            CityLocaleSeed("Dubai", "Dubai", { "00000" }, listOf("Sheikh Zayed Rd", "Jumeirah Beach Rd", "Al Wasl Rd", "Business Bay Blvd")),
-            CityLocaleSeed("Abu Dhabi", "Abu Dhabi", { "00000" }, listOf("Corniche Road", "Hamdan Bin Mohammed St", "Al Reem Island Blvd", "Khalifa St")),
-            CityLocaleSeed("Sharjah", "Sharjah", { "00000" }, listOf("Al Majaz Waterfront", "King Faisal St", "Al Taawun Rd", "University City Rd")),
-            CityLocaleSeed("Ajman", "Ajman", { "00000" }, listOf("Sheikh Khalifa Bin Zayed St", "Al Ittihad St", "Ajman Corniche", "Al Jurf St"))
+            CityLocaleSeed("Dubai", "Dubai", { "00000" }, listOf("Sheikh Zayed Rd", "Jumeirah Beach Rd", "Al Wasl Rd", "Business Bay Blvd"), 25.2048, 55.2708, "Asia/Dubai"),
+            CityLocaleSeed("Abu Dhabi", "Abu Dhabi", { "00000" }, listOf("Corniche Road", "Hamdan Bin Mohammed St", "Al Reem Island Blvd", "Khalifa St"), 24.4539, 54.3773, "Asia/Dubai"),
+            CityLocaleSeed("Sharjah", "Sharjah", { "00000" }, listOf("Al Majaz Waterfront", "King Faisal St", "Al Taawun Rd", "University City Rd"), 25.3463, 55.4209, "Asia/Dubai"),
+            CityLocaleSeed("Ajman", "Ajman", { "00000" }, listOf("Sheikh Khalifa Bin Zayed St", "Al Ittihad St", "Ajman Corniche", "Al Jurf St"), 25.4052, 55.5136, "Asia/Dubai")
         ),
         phoneGenerator = {
             val prefix = listOf("050", "052", "054", "055", "056", "058").random()
@@ -346,10 +374,10 @@ object VirtualIdentityCatalog {
             "Chakraborty", "Sikder", "Sheikh", "Gazi", "Pradhan", "Mondol", "Dewan", "Siddiqui"
         ),
         cities = listOf(
-            CityLocaleSeed("Dhaka", "Dhaka", { (1200 + Random.nextInt(1, 35)).toString() }, listOf("Gulshan Avenue", "Banani Road 11", "Dhanmondi Satmasjid Rd", "Uttara Sector 7")),
-            CityLocaleSeed("Chattogram", "Chattogram", { (4000 + Random.nextInt(1, 90)).toString() }, listOf("CDA Avenue", "GEC Circle", "Agrabad Commercial Area", "Nasirabad Housing")),
-            CityLocaleSeed("Sylhet", "Sylhet", { (3100 + Random.nextInt(1, 40)).toString() }, listOf("Zindabazar", "Amberkhana", "Shahjalal Upashahar", "Subidbazar")),
-            CityLocaleSeed("Rajshahi", "Rajshahi", { (6000 + Random.nextInt(1, 40)).toString() }, listOf("Shaheb Bazar", "Padma Residential", "Upashahar", "Vodra More"))
+            CityLocaleSeed("Dhaka", "Dhaka", { (1200 + Random.nextInt(1, 35)).toString() }, listOf("Gulshan Avenue", "Banani Road 11", "Dhanmondi Satmasjid Rd", "Uttara Sector 7"), 23.8103, 90.4125, "Asia/Dhaka"),
+            CityLocaleSeed("Chattogram", "Chattogram", { (4000 + Random.nextInt(1, 90)).toString() }, listOf("CDA Avenue", "GEC Circle", "Agrabad Commercial Area", "Nasirabad Housing"), 22.3569, 91.7832, "Asia/Dhaka"),
+            CityLocaleSeed("Sylhet", "Sylhet", { (3100 + Random.nextInt(1, 40)).toString() }, listOf("Zindabazar", "Amberkhana", "Shahjalal Upashahar", "Subidbazar"), 24.8949, 91.8687, "Asia/Dhaka"),
+            CityLocaleSeed("Rajshahi", "Rajshahi", { (6000 + Random.nextInt(1, 40)).toString() }, listOf("Shaheb Bazar", "Padma Residential", "Upashahar", "Vodra More"), 24.3745, 88.6042, "Asia/Dhaka")
         ),
         phoneGenerator = {
             val prefix = listOf("017", "018", "019", "016", "015", "013").random()
@@ -385,10 +413,10 @@ object VirtualIdentityCatalog {
             "Putri", "Sari", "Lestari", "Anggraini", "Wulandari", "Rahmawati", "Puspita", "Kurniawan"
         ),
         cities = listOf(
-            CityLocaleSeed("Jakarta", "DKI Jakarta", { (10110 + Random.nextInt(1, 500)).toString() }, listOf("Jl. Jend. Sudirman", "Jl. M.H. Thamrin", "Jl. Kemang Raya", "Jl. Rasuna Said")),
-            CityLocaleSeed("Bandung", "West Java", { (40111 + Random.nextInt(1, 200)).toString() }, listOf("Jl. Braga", "Jl. Asia Afrika", "Jl. Dago", "Jl. Setiabudi")),
-            CityLocaleSeed("Surabaya", "East Java", { (60111 + Random.nextInt(1, 200)).toString() }, listOf("Jl. Tunjungan", "Jl. Basuki Rahmat", "Jl. Raya Darmo", "Jl. Pemuda")),
-            CityLocaleSeed("Denpasar", "Bali", { (80111 + Random.nextInt(1, 200)).toString() }, listOf("Jl. Sunset Road", "Jl. Bypass Ngurah Rai", "Jl. Teuku Umar", "Jl. Gatot Subroto"))
+            CityLocaleSeed("Jakarta", "DKI Jakarta", { (10110 + Random.nextInt(1, 500)).toString() }, listOf("Jl. Jend. Sudirman", "Jl. M.H. Thamrin", "Jl. Kemang Raya", "Jl. Rasuna Said"), -6.2088, 106.8456, "Asia/Jakarta"),
+            CityLocaleSeed("Bandung", "West Java", { (40111 + Random.nextInt(1, 200)).toString() }, listOf("Jl. Braga", "Jl. Asia Afrika", "Jl. Dago", "Jl. Setiabudi"), -6.9175, 107.6191, "Asia/Jakarta"),
+            CityLocaleSeed("Surabaya", "East Java", { (60111 + Random.nextInt(1, 200)).toString() }, listOf("Jl. Tunjungan", "Jl. Basuki Rahmat", "Jl. Raya Darmo", "Jl. Pemuda"), -7.2575, 112.7521, "Asia/Jakarta"),
+            CityLocaleSeed("Denpasar", "Bali", { (80111 + Random.nextInt(1, 200)).toString() }, listOf("Jl. Sunset Road", "Jl. Bypass Ngurah Rai", "Jl. Teuku Umar", "Jl. Gatot Subroto"), -8.6705, 115.2126, "Asia/Makassar")
         ),
         phoneGenerator = {
             val prefix = listOf("0812", "0813", "0821", "0852", "0857", "0878").random()
@@ -522,4 +550,34 @@ object VirtualIdentityCatalog {
         targetVmClipboard: String,
         fallbackClipboard: String
     ): String = targetVmClipboard.ifBlank { fallbackClipboard }
+
+    fun resolveGeoTimezone(
+        vm: VirtualDeviceEntity,
+        nowMs: Long = System.currentTimeMillis()
+    ): VirtualGeoTimezoneProfile {
+        val country = IdentityCountry.fromNameOrCode(vm.personaCountry)
+        val countryData = localeByCountry[country] ?: indiaData
+        val citySeed = countryData.cities.find {
+            it.city.equals(vm.personaCity.trim(), ignoreCase = true)
+        } ?: countryData.cities.first()
+        val tzId = citySeed.timeZoneId.ifBlank { country.defaultTimeZoneId }
+        val offsetMins = java.util.TimeZone.getTimeZone(tzId).getOffset(nowMs) / 60000
+        // Deterministic per-VM micro-offset (~1.5km) so parallel devices don't share exact same GPS pin
+        val seed = (vm.id.coerceAtLeast(1L) * 37L)
+        val latJitter = (((seed % 29L) - 14L) * 0.0011)
+        val lngJitter = ((((seed / 7L) % 29L) - 14L) * 0.0011)
+        val lat = ((citySeed.latitude + latJitter) * 10000.0).toLong() / 10000.0
+        val lng = ((citySeed.longitude + lngJitter) * 10000.0).toLong() / 10000.0
+        return VirtualGeoTimezoneProfile(
+            country = country,
+            city = if (vm.personaCity.isNotBlank()) vm.personaCity else citySeed.city,
+            state = if (vm.personaState.isNotBlank()) vm.personaState else citySeed.state,
+            timeZoneId = tzId,
+            utcOffsetMinutes = offsetMins,
+            jsLocaleTag = country.jsLocaleTag,
+            acceptLanguageHeader = country.acceptLanguageHeader,
+            latitude = lat,
+            longitude = lng
+        )
+    }
 }

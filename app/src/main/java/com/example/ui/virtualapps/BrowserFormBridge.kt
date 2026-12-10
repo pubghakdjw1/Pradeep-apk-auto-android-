@@ -15,7 +15,16 @@ class DroidSpaceFormJsBridge(
         typedValue: String,
         isInputEvent: Boolean
     ) -> Unit,
-    private val onWebCopyCallback: (copiedText: String) -> Unit = {}
+    private val onWebCopyCallback: (copiedText: String) -> Unit = {},
+    private val onChoiceEventCallback: (
+        fieldKey: String,
+        selectorHint: String,
+        selectedValue: String,
+        selectedIndex: Int,
+        isChecked: Boolean,
+        isCheckboxOrRadio: Boolean
+    ) -> Unit = { _, _, _, _, _, _ -> },
+    private val onFormSubmitCallback: (selectorHint: String) -> Unit = {}
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
 
@@ -33,6 +42,37 @@ class DroidSpaceFormJsBridge(
         val value = typedValue ?: ""
         mainHandler.post {
             onFormEventCallback(cleanKey, cleanSelector, category, value, isInputEvent)
+        }
+    }
+
+    @JavascriptInterface
+    fun onChoiceEvent(
+        fieldKey: String?,
+        selectorHint: String?,
+        selectedValue: String?,
+        selectedIndex: Int,
+        isChecked: Boolean,
+        isCheckboxOrRadio: Boolean
+    ) {
+        val cleanKey = fieldKey?.takeIf { it.isNotBlank() } ?: return
+        val cleanSelector = selectorHint?.takeIf { it.isNotBlank() } ?: cleanKey
+        mainHandler.post {
+            onChoiceEventCallback(
+                cleanKey,
+                cleanSelector,
+                selectedValue ?: "",
+                selectedIndex,
+                isChecked,
+                isCheckboxOrRadio
+            )
+        }
+    }
+
+    @JavascriptInterface
+    fun onFormSubmit(selectorHint: String?) {
+        val cleanSelector = selectorHint?.trim().orEmpty()
+        mainHandler.post {
+            onFormSubmitCallback(cleanSelector)
         }
     }
 
@@ -100,13 +140,47 @@ object BrowserFormScripts {
                 if (!el || !el.tagName) return '';
                 if (el.id) return '#' + CSS.escape(el.id);
                 if (el.name) return el.tagName.toLowerCase() + '[name="' + String(el.name).replace(/"/g, '\\"') + '"]';
+                if (el.getAttribute && el.getAttribute('data-testid')) {
+                    return '[data-testid="' + String(el.getAttribute('data-testid')).replace(/"/g, '\\"') + '"]';
+                }
                 if (el.placeholder) return el.tagName.toLowerCase() + '[placeholder="' + String(el.placeholder).replace(/"/g, '\\"') + '"]';
                 if (el.getAttribute && el.getAttribute('aria-label')) {
                     return el.tagName.toLowerCase() + '[aria-label="' + String(el.getAttribute('aria-label')).replace(/"/g, '\\"') + '"]';
                 }
+                if (el.tagName === 'A' && el.getAttribute('href')) {
+                    const href = String(el.getAttribute('href'));
+                    if (href.length > 0 && href.length <= 120 && !href.startsWith('javascript:')) {
+                        return 'a[href="' + href.replace(/"/g, '\\"') + '"]';
+                    }
+                }
                 const all = Array.from(document.querySelectorAll(el.tagName));
                 const idx = all.indexOf(el);
                 return el.tagName.toLowerCase() + ':nth-of-type(' + (idx + 1) + ')';
+            };
+
+            const buildDomPath = (el) => {
+                const parts = [];
+                let cur = el;
+                while (cur && cur.nodeType === 1 && cur.tagName && parts.length < 10) {
+                    const tag = cur.tagName.toLowerCase();
+                    if (cur.id) {
+                        parts.unshift('#' + CSS.escape(cur.id));
+                        break;
+                    }
+                    if (tag === 'body' || tag === 'html') {
+                        parts.unshift(tag);
+                        break;
+                    }
+                    let nth = 1;
+                    let sib = cur.previousElementSibling;
+                    while (sib) {
+                        nth++;
+                        sib = sib.previousElementSibling;
+                    }
+                    parts.unshift(tag + ':nth-child(' + nth + ')');
+                    cur = cur.parentElement;
+                }
+                return parts.join(' > ');
             };
 
             window.__dsClassifyField = classifyField;
@@ -118,11 +192,32 @@ object BrowserFormScripts {
                     const y = ny * window.innerHeight;
                     let el = document.elementFromPoint(x, y);
                     if (!el) return '';
-                    const clickable = el.closest ? el.closest('button, a, [role="button"], input[type="button"], input[type="submit"], [data-clipboard-text]') : null;
+                    const clickable = el.closest ? el.closest('button, a, [role="button"], input, select, textarea, label, [data-clipboard-text]') : null;
                     if (clickable) el = clickable;
                     return buildSelector(el);
                 } catch(e) {
                     return '';
+                }
+            };
+
+            window.__dsGetTapTargetAtPoint = (nx, ny) => {
+                try {
+                    const x = nx * window.innerWidth;
+                    const y = ny * window.innerHeight;
+                    let el = document.elementFromPoint(x, y);
+                    if (!el) return '{}';
+                    const clickable = el.closest ? el.closest('button, a, [role="button"], input, select, textarea, label, [data-clipboard-text]') : null;
+                    if (clickable) el = clickable;
+                    const rawText = (el.innerText || el.textContent || el.value || (el.getAttribute && (el.getAttribute('aria-label') || el.getAttribute('title') || el.getAttribute('placeholder'))) || '').trim();
+                    const cleanText = rawText.replace(/\s+/g, ' ').slice(0, 64);
+                    return JSON.stringify({
+                        selector: buildSelector(el),
+                        domPath: buildDomPath(el),
+                        text: cleanText,
+                        tag: el.tagName ? el.tagName.toUpperCase() : ''
+                    });
+                } catch(e) {
+                    return '{}';
                 }
             };
 
@@ -138,6 +233,9 @@ object BrowserFormScripts {
             // Intercept Web Clipboard API & execCommand('copy') + copy event (works even on background headless WebViews!)
             if (!window.__dsClipboardInstalled) {
                 window.__dsClipboardInstalled = true;
+                try {
+                    document.hasFocus = () => true;
+                } catch(e) {}
                 try {
                     if (!navigator.clipboard) {
                         Object.defineProperty(navigator, 'clipboard', {
@@ -199,49 +297,88 @@ object BrowserFormScripts {
                     } catch(err) {}
                 }, true);
 
-                // Also capture clicks on elements with data-clipboard-text or common Copy buttons
+                // Capture clicks on data-clipboard-text or text/icon Copy buttons
                 document.addEventListener('click', (e) => {
                     try {
-                        const btn = e.target && e.target.closest ? e.target.closest('[data-clipboard-text], [data-copy], button, a') : e.target;
+                        const btn = e.target && e.target.closest ? e.target.closest('[data-clipboard-text], [data-copy], button, a, [role="button"]') : e.target;
                         if (!btn) return;
                         const attrClip = btn.getAttribute && (btn.getAttribute('data-clipboard-text') || btn.getAttribute('data-copy'));
                         if (attrClip) {
                             emitCopy(attrClip);
                             return;
                         }
-                        const txt = (btn.innerText || btn.textContent || '').trim().toLowerCase();
-                        if (txt === 'copy' || txt.includes('copy email') || txt.includes('copy mail') || txt.includes('copy address') || txt.includes('copy code') || txt.includes('copy otp')) {
+                        const meta = [
+                            btn.innerText || btn.textContent || '',
+                            (btn.getAttribute && btn.getAttribute('aria-label')) || '',
+                            (btn.getAttribute && btn.getAttribute('title')) || '',
+                            btn.id || '',
+                            typeof btn.className === 'string' ? btn.className : ''
+                        ].join(' ').toLowerCase();
+                        if (meta.includes('copy')) {
                             setTimeout(() => {
-                                const inp = document.querySelector('input[type="email"], input#mail, input[readonly], input[value*="@"]');
-                                if (inp && inp.value && inp.value.includes('@')) {
-                                    emitCopy(inp.value);
-                                }
-                            }, 80);
+                                if (window.__dsCopyCurrentContext) window.__dsCopyCurrentContext(true);
+                            }, 90);
                         }
                     } catch(err) {}
                 }, true);
             }
 
-            window.__dsCopyCurrentContext = () => {
+            window.__dsCopyCurrentContext = (preferMailOrOtp) => {
                 try {
                     const sel = window.getSelection ? String(window.getSelection().toString() || '').trim() : '';
                     if (sel) { emitCopy(sel); return; }
-                    const active = document.activeElement || window.__dsLastFocusedEl;
-                    if (active && active.value && String(active.value).trim()) {
-                        emitCopy(String(active.value).trim());
-                        return;
+                    if (!preferMailOrOtp) {
+                        const active = document.activeElement || window.__dsLastFocusedEl;
+                        if (active && active.value && String(active.value).trim()) {
+                            emitCopy(String(active.value).trim());
+                            return;
+                        }
                     }
-                    const emailInp = document.querySelector('input[type="email"], input#mail, input[readonly][value*="@"], input[value*="@"]');
+                    const emailInp = document.querySelector('input#mail, input#fe_text, input[type="email"], input[readonly][value*="@"], input[value*="@"]');
                     if (emailInp && emailInp.value && emailInp.value.includes('@')) {
                         emitCopy(emailInp.value);
                         return;
+                    }
+                    const emailTextEl = document.querySelector('#mailAddress, .mail-address, [data-clipboard-text*="@"]');
+                    if (emailTextEl) {
+                        const val = emailTextEl.value || emailTextEl.getAttribute('data-clipboard-text') || emailTextEl.innerText || '';
+                        if (val.includes('@')) { emitCopy(val.trim()); return; }
                     }
                     const bodyText = document.body ? (document.body.innerText || '') : '';
                     const emailMatch = bodyText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/);
                     if (emailMatch && emailMatch[0]) {
                         emitCopy(emailMatch[0]);
+                        return;
+                    }
+                    const otpMatch = bodyText.match(/\b\d{4,8}\b/);
+                    if (otpMatch && otpMatch[0]) {
+                        emitCopy(otpMatch[0]);
                     }
                 } catch(e) {}
+            };
+
+            window.__dsExtractOtpCode = () => {
+                try {
+                    const otpInp = document.querySelector('input[autocomplete="one-time-code"], input[name*="otp" i], input[id*="otp" i], input[name*="code" i], input[placeholder*="code" i], input[placeholder*="otp" i]');
+                    const bodyText = document.body ? (document.body.innerText || '') : '';
+                    const contextual = bodyText.match(/(?:otp|code|verification|verify|pin|passcode)[^0-9]{0,24}(\d{4,8})\b/i);
+                    if (contextual && contextual[1]) return contextual[1];
+                    const strictSix = bodyText.match(/\b(\d{6})\b/);
+                    if (strictSix && strictSix[1]) return strictSix[1];
+                    const anyOtp = bodyText.match(/\b(\d{4,8})\b/);
+                    if (anyOtp && anyOtp[1]) return anyOtp[1];
+                    if (otpInp && otpInp.value && /^\d{4,8}$/.test(otpInp.value.trim())) return otpInp.value.trim();
+                } catch(e) {}
+                return '';
+            };
+
+            window.__dsExtractOtpAndCopy = () => {
+                const code = window.__dsExtractOtpCode ? window.__dsExtractOtpCode() : '';
+                if (code) {
+                    emitCopy(code);
+                    return code;
+                }
+                return '';
             };
 
             let debounceTimer = null;
@@ -252,6 +389,7 @@ object BrowserFormScripts {
                 const type = (el.type || '').toLowerCase();
                 if (['hidden', 'submit', 'button', 'reset', 'file'].includes(type)) return;
                 window.__dsLastFocusedEl = el;
+                if (tag === 'SELECT' || type === 'checkbox' || type === 'radio') return;
                 const selector = buildSelector(el);
                 const cat = classifyField(el);
                 const key = cat + '::' + selector;
@@ -269,27 +407,130 @@ object BrowserFormScripts {
                 clearTimeout(debounceTimer);
                 debounceTimer = setTimeout(() => notify(target, true), 90);
             }, true);
+
+            document.addEventListener('change', (e) => {
+                if (window.__dsSuppressInputEcho) return;
+                const el = e.target;
+                if (!el || !window.DroidSpaceBridge || !window.DroidSpaceBridge.onChoiceEvent) return;
+                const tag = (el.tagName || '').toUpperCase();
+                const type = (el.type || '').toLowerCase();
+                if (tag === 'SELECT' || type === 'checkbox' || type === 'radio') {
+                    const selector = buildSelector(el);
+                    const cat = classifyField(el);
+                    const key = cat + '::' + selector;
+                    const isBox = (type === 'checkbox' || type === 'radio');
+                    const selIdx = (tag === 'SELECT' && typeof el.selectedIndex === 'number') ? el.selectedIndex : -1;
+                    const val = (el.value !== undefined && el.value !== null) ? String(el.value) : '';
+                    window.DroidSpaceBridge.onChoiceEvent(key, selector, val, selIdx, !!el.checked, isBox);
+                }
+            }, true);
+
+            document.addEventListener('keydown', (e) => {
+                if (window.__dsSuppressInputEcho) return;
+                if (e.key === 'Enter' && window.DroidSpaceBridge && window.DroidSpaceBridge.onFormSubmit) {
+                    const el = e.target;
+                    const tag = el && el.tagName ? el.tagName.toUpperCase() : '';
+                    if (tag === 'INPUT') {
+                        const selector = buildSelector(el);
+                        window.DroidSpaceBridge.onFormSubmit(selector);
+                    }
+                }
+            }, true);
+
+            document.addEventListener('submit', (e) => {
+                if (window.__dsSuppressInputEcho) return;
+                if (window.DroidSpaceBridge && window.DroidSpaceBridge.onFormSubmit) {
+                    const form = e.target;
+                    const selector = form ? buildSelector(form) : '';
+                    window.DroidSpaceBridge.onFormSubmit(selector);
+                }
+            }, true);
         })();
     """.trimIndent()
 
-    fun buildSmartTapJs(normX: Float, normY: Float, selectorHint: String): String {
+    fun buildSmartTapJs(
+        normX: Float,
+        normY: Float,
+        selectorHint: String,
+        domPath: String = "",
+        targetText: String = "",
+        targetTag: String = ""
+    ): String {
         val safeSelector = JSONObject.quote(selectorHint)
+        val safeDomPath = JSONObject.quote(domPath)
+        val safeText = JSONObject.quote(targetText)
+        val safeTag = JSONObject.quote(targetTag)
         return """
             (function() {
                 try {
                     let el = null;
                     const hint = $safeSelector;
+                    const path = $safeDomPath;
+                    const targetText = $safeText;
+                    const targetTag = $safeTag;
+                    const tx = $normX * window.innerWidth;
+                    const ty = $normY * window.innerHeight;
+
+                    // 1. Specific unique selector (id, name, data-testid, aria-label, href)
                     if (hint && !hint.includes(':nth-of-type')) {
                         try { el = document.querySelector(hint); } catch(e) {}
                     }
-                    if (!el) {
-                        const x = $normX * window.innerWidth;
-                        const y = $normY * window.innerHeight;
-                        el = document.elementFromPoint(x, y);
+
+                    // 2. Full ancestor DOM path (:nth-child chain from #id/body)
+                    if (!el && path) {
+                        try {
+                            const cand = document.querySelector(path);
+                            if (cand && (!targetTag || cand.tagName.toUpperCase() === targetTag)) {
+                                el = cand;
+                            }
+                        } catch(e) {}
                     }
+
+                    // 3. Text + nearest-coordinate match for dynamic React/SPA buttons
+                    if (!el && targetText && targetText.length >= 2) {
+                        const candidates = Array.from(document.querySelectorAll('button, a, [role="button"], input[type="submit"], input[type="button"], label, span, div'));
+                        let bestDist = 1e9;
+                        const normTarget = targetText.toLowerCase();
+                        for (const c of candidates) {
+                            if (targetTag && c.tagName.toUpperCase() !== targetTag) continue;
+                            const txt = (c.innerText || c.textContent || c.value || (c.getAttribute && (c.getAttribute('aria-label') || c.getAttribute('title'))) || '').replace(/\s+/g, ' ').trim().toLowerCase();
+                            if (!txt || txt.length > 90) continue;
+                            if (txt === normTarget || (normTarget.length >= 4 && txt.includes(normTarget))) {
+                                const r = c.getBoundingClientRect();
+                                if (r.width <= 0 || r.height <= 0) continue;
+                                const cx = r.left + r.width / 2;
+                                const cy = r.top + r.height / 2;
+                                const dist = Math.hypot(cx - tx, cy - ty);
+                                if (dist < bestDist) {
+                                    bestDist = dist;
+                                    el = c;
+                                }
+                            }
+                        }
+                    }
+
+                    // 4. Exact point coordinate fallback (now matches 1:1 with synced viewport size)
+                    if (!el) {
+                        el = document.elementFromPoint(tx, ty);
+                    }
+
                     if (el) {
+                        try { el.scrollIntoView({ block: 'nearest', inline: 'nearest' }); } catch(e) {}
+                        const rect = el.getBoundingClientRect();
+                        const cx = rect.width > 0 ? (rect.left + rect.width / 2) : tx;
+                        const cy = rect.height > 0 ? (rect.top + rect.height / 2) : ty;
+                        const evtOpts = { bubbles: true, cancelable: true, view: window, clientX: cx, clientY: cy };
+                        try { el.dispatchEvent(new PointerEvent('pointerdown', evtOpts)); } catch(e) {}
+                        try { el.dispatchEvent(new MouseEvent('mousedown', evtOpts)); } catch(e) {}
+                        try { el.dispatchEvent(new PointerEvent('pointerup', evtOpts)); } catch(e) {}
+                        try { el.dispatchEvent(new MouseEvent('mouseup', evtOpts)); } catch(e) {}
                         if (el.focus) el.focus();
                         if (el.click) el.click();
+                        try {
+                            const prev = el.style.outline;
+                            el.style.outline = '2px solid #22D3EE';
+                            setTimeout(() => { el.style.outline = prev; }, 350);
+                        } catch(e) {}
                     }
                 } catch(e) {}
             })();
@@ -548,6 +789,99 @@ object BrowserFormScripts {
                     });
                 } finally {
                     setTimeout(() => { window.__dsSuppressInputEcho = false; }, 150);
+                }
+            })();
+        """.trimIndent()
+    }
+
+    fun buildApplyChoiceJs(
+        selectorHint: String,
+        selectedValue: String,
+        selectedIndex: Int,
+        isChecked: Boolean,
+        isCheckboxOrRadio: Boolean
+    ): String {
+        val safeSelector = JSONObject.quote(selectorHint)
+        val safeVal = JSONObject.quote(selectedValue)
+        return """
+            (function() {
+                try {
+                    window.__dsSuppressInputEcho = true;
+                    let el = null;
+                    const sel = $safeSelector;
+                    if (sel) {
+                        try { el = document.querySelector(sel); } catch(e) {}
+                    }
+                    if (!el && $isCheckboxOrRadio) {
+                        const val = $safeVal;
+                        el = document.querySelector('input[type="checkbox"][value="' + val + '"], input[type="radio"][value="' + val + '"]');
+                    }
+                    if (!el) return;
+                    if ($isCheckboxOrRadio) {
+                        el.checked = $isChecked;
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                        el.dispatchEvent(new Event('click', { bubbles: true }));
+                    } else if (el.tagName === 'SELECT') {
+                        const targetVal = $safeVal;
+                        let matched = false;
+                        if (targetVal) {
+                            for (const opt of el.options) {
+                                if (opt.value === targetVal) {
+                                    el.value = targetVal;
+                                    matched = true;
+                                    break;
+                                }
+                            }
+                        }
+                        if (!matched && $selectedIndex >= 0 && $selectedIndex < el.options.length) {
+                            el.selectedIndex = $selectedIndex;
+                        }
+                        el.dispatchEvent(new Event('input', { bubbles: true }));
+                        el.dispatchEvent(new Event('change', { bubbles: true }));
+                    }
+                    try {
+                        const prev = el.style.outline;
+                        el.style.outline = '2px solid #22D3EE';
+                        setTimeout(() => { el.style.outline = prev; }, 650);
+                    } catch(e) {}
+                } finally {
+                    setTimeout(() => { window.__dsSuppressInputEcho = false; }, 140);
+                }
+            })();
+        """.trimIndent()
+    }
+
+    fun buildFormSubmitJs(selectorHint: String): String {
+        val safeSelector = JSONObject.quote(selectorHint)
+        return """
+            (function() {
+                try {
+                    window.__dsSuppressInputEcho = true;
+                    let target = null;
+                    const sel = $safeSelector;
+                    if (sel) {
+                        try { target = document.querySelector(sel); } catch(e) {}
+                    }
+                    if (!target) {
+                        target = window.__dsLastFocusedEl || document.activeElement;
+                    }
+                    const form = (target && target.tagName === 'FORM') ? target : (target && target.form ? target.form : document.querySelector('form'));
+                    if (target && target.tagName === 'INPUT') {
+                        const kd = new KeyboardEvent('keydown', { key: 'Enter', code: 'Enter', keyCode: 13, which: 13, bubbles: true, cancelable: true });
+                        target.dispatchEvent(kd);
+                    }
+                    if (form) {
+                        const submitBtn = form.querySelector('button[type="submit"], input[type="submit"], button:not([type="button"])');
+                        if (submitBtn) {
+                            submitBtn.click();
+                        } else if (form.requestSubmit) {
+                            form.requestSubmit();
+                        } else {
+                            form.submit();
+                        }
+                    }
+                } catch(e) {} finally {
+                    setTimeout(() => { window.__dsSuppressInputEcho = false; }, 180);
                 }
             })();
         """.trimIndent()

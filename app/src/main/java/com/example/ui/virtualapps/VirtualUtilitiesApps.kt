@@ -53,9 +53,13 @@ import androidx.compose.ui.unit.dp
 import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
+import com.example.model.VirtualIdentityCatalog
 import com.example.viewmodel.RuntimeOsState
 import kotlinx.coroutines.delay
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 
 @Composable
 fun VirtualNotesApp(
@@ -385,7 +389,28 @@ fun VirtualSketchApp(accent: Color, isDark: Boolean) {
 }
 
 @Composable
-fun VirtualClockApp(accent: Color, isDark: Boolean) {
+fun VirtualClockApp(
+    vm: VirtualDeviceEntity = VirtualDeviceEntity(name = "Virtual Device"),
+    accent: Color,
+    isDark: Boolean
+) {
+    val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
+        VirtualIdentityCatalog.resolveGeoTimezone(vm)
+    }
+    var localTime by remember { mutableStateOf("--:--:--") }
+    var localDate by remember { mutableStateOf("") }
+    LaunchedEffect(geo.timeZoneId) {
+        val tz = TimeZone.getTimeZone(geo.timeZoneId)
+        val timeFmt = SimpleDateFormat("HH:mm:ss", Locale.US).apply { timeZone = tz }
+        val dateFmt = SimpleDateFormat("EEE, MMM d, yyyy", Locale.US).apply { timeZone = tz }
+        while (true) {
+            val now = Date()
+            localTime = timeFmt.format(now)
+            localDate = dateFmt.format(now)
+            delay(1000L)
+        }
+    }
+
     var running by remember { mutableStateOf(false) }
     var elapsedMs by remember { mutableLongStateOf(0L) }
 
@@ -397,25 +422,63 @@ fun VirtualClockApp(accent: Color, isDark: Boolean) {
     }
 
     val bg = if (isDark) Color(0xFF0A101D) else Color(0xFFF4F7FB)
+    val cardBg = if (isDark) Color(0xFF121C30) else Color.White
     val textColor = if (isDark) Color(0xFFF1F5F9) else Color(0xFF0F172A)
     val secs = (elapsedMs / 1000L) % 60L
     val mins = (elapsedMs / 60000L)
     val tenths = (elapsedMs / 100L) % 10L
 
     Column(
-        modifier = Modifier.fillMaxSize().background(bg).padding(20.dp),
-        verticalArrangement = Arrangement.Center,
+        modifier = Modifier.fillMaxSize().background(bg).padding(16.dp),
+        verticalArrangement = Arrangement.spacedBy(16.dp, Alignment.CenterVertically),
         horizontalAlignment = Alignment.CenterHorizontally
     ) {
-        Text("Virtual Stopwatch", style = MaterialTheme.typography.titleLarge, color = textColor)
-        Spacer(Modifier.height(18.dp))
+        Card(
+            colors = CardDefaults.cardColors(containerColor = cardBg),
+            modifier = Modifier.fillMaxWidth()
+        ) {
+            Column(
+                modifier = Modifier.fillMaxWidth().padding(14.dp),
+                horizontalAlignment = Alignment.CenterHorizontally,
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                Text(
+                    text = "${geo.city}, ${geo.country.displayName} (${geo.country.code})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = accent,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = localTime,
+                    style = MaterialTheme.typography.displaySmall,
+                    color = textColor,
+                    fontWeight = FontWeight.Bold
+                )
+                Text(
+                    text = "$localDate · ${geo.gmtLabel}",
+                    style = MaterialTheme.typography.bodyMedium,
+                    color = textColor.copy(alpha = 0.8f)
+                )
+                Text(
+                    text = "Zone: ${geo.timeZoneId} · Locale: ${geo.jsLocaleTag}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF38BDF8)
+                )
+                Text(
+                    text = "Maps GPS: ${geo.latitude}, ${geo.longitude}",
+                    style = MaterialTheme.typography.labelSmall,
+                    color = Color(0xFF34D399)
+                )
+            }
+        }
+
+        Text("Virtual Stopwatch", style = MaterialTheme.typography.titleMedium, color = textColor)
         Text(
             text = String.format(Locale.US, "%02d:%02d.%d", mins, secs, tenths),
-            style = MaterialTheme.typography.displaySmall,
+            style = MaterialTheme.typography.headlineLarge,
             color = accent,
             textAlign = TextAlign.Center
         )
-        Spacer(Modifier.height(24.dp))
         Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             Button(
                 onClick = { running = !running },

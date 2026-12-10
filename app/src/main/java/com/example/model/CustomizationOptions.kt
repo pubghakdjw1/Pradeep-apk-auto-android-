@@ -344,32 +344,51 @@ enum class VmPresetTemplate(
     )
 }
 
+enum class SyncDelayPreset(
+    val label: String,
+    val shortLabel: String,
+    val minSec: Int,
+    val maxSec: Int
+) {
+    INSTANT("Instant (No Delay)", "0s Sync", 0, 0),
+    FAST_2_4("Random 2s – 4s", "2–4s Gap", 2, 4),
+    MEDIUM_2_10("Random 2s – 10s", "2–10s Gap", 2, 10),
+    SLOW_5_15("Random 5s – 15s", "5–15s Gap", 5, 15);
+
+    fun next(): SyncDelayPreset = entries[(ordinal + 1) % entries.size]
+}
+
 sealed interface MultiSyncCommand {
     val sourceVmId: Long
+    val targetVmId: Long?
     val nonce: Long
 
     data class NavigateUrl(
         override val sourceVmId: Long,
         val url: String,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class BrowserBack(
         override val sourceVmId: Long,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class BrowserReload(
         override val sourceVmId: Long,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class BrowserWipe(
         override val sourceVmId: Long,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -377,6 +396,7 @@ sealed interface MultiSyncCommand {
         override val sourceVmId: Long,
         val fractionY: Float,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -385,7 +405,11 @@ sealed interface MultiSyncCommand {
         val normX: Float,
         val normY: Float,
         val selectorHint: String = "",
+        val domPath: String = "",
+        val targetText: String = "",
+        val targetTag: String = "",
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -394,24 +418,28 @@ sealed interface MultiSyncCommand {
         val tabId: String,
         val url: String = "https://duckduckgo.com",
         val title: String = "New Tab",
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class SwitchBrowserTab(
         override val sourceVmId: Long,
         val tabId: String,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class CloseBrowserTab(
         override val sourceVmId: Long,
         val tabId: String,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
     data class CopySelection(
         override val sourceVmId: Long,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -422,6 +450,7 @@ sealed interface MultiSyncCommand {
         val fallbackClipboard: String,
         val pasteSameAsSource: Boolean = false,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -433,6 +462,7 @@ sealed interface MultiSyncCommand {
         val rawValue: String,
         val overrideUnique: Boolean? = null,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
 
@@ -440,6 +470,63 @@ sealed interface MultiSyncCommand {
         override val sourceVmId: Long,
         val includeFrontVm: Boolean = true,
         val tabId: String? = null,
+        override val targetVmId: Long? = null,
         override val nonce: Long = System.nanoTime()
     ) : MultiSyncCommand
+
+    data class SmartChoiceSync(
+        override val sourceVmId: Long,
+        val fieldKey: String,
+        val selectorHint: String,
+        val selectedValue: String = "",
+        val selectedIndex: Int = -1,
+        val isChecked: Boolean = false,
+        val isCheckboxOrRadio: Boolean = false,
+        val tabId: String? = null,
+        override val targetVmId: Long? = null,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class FormSubmitSync(
+        override val sourceVmId: Long,
+        val selectorHint: String = "",
+        val tabId: String? = null,
+        override val targetVmId: Long? = null,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class ExtractOtpSync(
+        override val sourceVmId: Long,
+        val tabId: String? = null,
+        override val targetVmId: Long? = null,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    data class ToggleDesktopMode(
+        override val sourceVmId: Long,
+        val desktopMode: Boolean,
+        val tabId: String? = null,
+        override val targetVmId: Long? = null,
+        override val nonce: Long = System.nanoTime()
+    ) : MultiSyncCommand
+
+    fun withTargetVm(vmId: Long): MultiSyncCommand = when (this) {
+        is NavigateUrl -> copy(targetVmId = vmId)
+        is BrowserBack -> copy(targetVmId = vmId)
+        is BrowserReload -> copy(targetVmId = vmId)
+        is BrowserWipe -> copy(targetVmId = vmId)
+        is BrowserScroll -> copy(targetVmId = vmId)
+        is BrowserTap -> copy(targetVmId = vmId)
+        is OpenBrowserTab -> copy(targetVmId = vmId)
+        is SwitchBrowserTab -> copy(targetVmId = vmId)
+        is CloseBrowserTab -> copy(targetVmId = vmId)
+        is CopySelection -> copy(targetVmId = vmId)
+        is SmartPasteSync -> copy(targetVmId = vmId)
+        is SmartInputSync -> copy(targetVmId = vmId)
+        is SmartAutoFillForm -> copy(targetVmId = vmId)
+        is SmartChoiceSync -> copy(targetVmId = vmId)
+        is FormSubmitSync -> copy(targetVmId = vmId)
+        is ExtractOtpSync -> copy(targetVmId = vmId)
+        is ToggleDesktopMode -> copy(targetVmId = vmId)
+    }
 }

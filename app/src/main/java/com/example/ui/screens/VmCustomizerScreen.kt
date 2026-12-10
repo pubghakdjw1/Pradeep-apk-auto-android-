@@ -89,9 +89,13 @@ import com.example.model.ResolutionPreset
 import com.example.model.SmoothnessMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
+import com.example.model.VirtualIdentityCatalog
 import com.example.model.WallpaperOption
 import com.example.ui.virtualapps.buildUserAgent
+import java.text.SimpleDateFormat
+import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalMaterial3Api::class)
@@ -1051,6 +1055,46 @@ private fun IdentityCustomizerSection(
                     singleLine = true,
                     modifier = Modifier.weight(1f)
                 )
+            }
+
+            val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
+                VirtualIdentityCatalog.resolveGeoTimezone(vm)
+            }
+            val localClockStr = remember(geo.timeZoneId) {
+                SimpleDateFormat("EEE, MMM d · HH:mm", Locale.US).apply {
+                    timeZone = TimeZone.getTimeZone(geo.timeZoneId)
+                }.format(Date())
+            }
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Text(
+                        text = "Synced Country Clock, Timezone & Maps GPS",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = accent,
+                        fontWeight = FontWeight.Bold
+                    )
+                    Text(
+                        text = "Local Time: $localClockStr (${geo.gmtLabel})",
+                        style = MaterialTheme.typography.bodySmall
+                    )
+                    Text(
+                        text = "IANA Timezone: ${geo.timeZoneId} · Locale: ${geo.jsLocaleTag}",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF38BDF8)
+                    )
+                    Text(
+                        text = "GPS Pin: ${geo.latitude}, ${geo.longitude} (${geo.city}, ${geo.country.code})",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = Color(0xFF34D399)
+                    )
+                }
             }
         }
     }

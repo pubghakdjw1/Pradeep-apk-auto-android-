@@ -29,6 +29,7 @@ import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
+import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.ContentCopy
@@ -75,6 +76,7 @@ import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
@@ -108,6 +110,7 @@ fun HypervisorHomeScreen(
 ) {
     var showCreateSheet by remember { mutableStateOf(false) }
     var showMultiPicker by remember { mutableStateOf(false) }
+    var showGuideDialog by remember { mutableStateOf(false) }
     var vmPendingDelete by remember { mutableStateOf<VirtualDeviceEntity?>(null) }
 
     Scaffold(
@@ -158,6 +161,7 @@ fun HypervisorHomeScreen(
                 item {
                     HypervisorHeroHeader(
                         uiState = uiState,
+                        onOpenGuide = { showGuideDialog = true },
                         onToggleHostDark = onToggleHostDark,
                         onToggleFastBoot = onToggleFastBoot,
                         onToggleAutoBoot = onToggleAutoBoot
@@ -322,6 +326,31 @@ fun HypervisorHomeScreen(
             },
             dismissButton = {
                 TextButton(onClick = { showMultiPicker = false }) { Text("Cancel") }
+            }
+        )
+    }
+
+    if (showGuideDialog) {
+        val ctx = LocalContext.current
+        val guideText = remember {
+            runCatching {
+                ctx.assets.open("DroidSpace_Features_Guide.txt").bufferedReader().use { it.readText() }
+            }.getOrDefault("Open /DroidSpace_Features_Guide.txt for complete documentation.")
+        }
+        AlertDialog(
+            onDismissRequest = { showGuideDialog = false },
+            title = { Text("DroidSpace Features & Copy-Paste Guide") },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .height(340.dp)
+                        .verticalScroll(rememberScrollState())
+                ) {
+                    Text(text = guideText, style = MaterialTheme.typography.bodySmall)
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showGuideDialog = false }) { Text("Close") }
             }
         )
     }
@@ -519,6 +548,7 @@ private fun MultiDeviceSyncCard(
 @Composable
 private fun HypervisorHeroHeader(
     uiState: DroidSpaceUiState,
+    onOpenGuide: () -> Unit,
     onToggleHostDark: (Boolean) -> Unit,
     onToggleFastBoot: (Boolean) -> Unit,
     onToggleAutoBoot: (Boolean) -> Unit
@@ -571,19 +601,35 @@ private fun HypervisorHeroHeader(
                         color = Color.White
                     )
                 }
-                IconButton(
-                    onClick = { onToggleHostDark(!uiState.hostPrefs.hostDarkTheme) },
-                    modifier = Modifier
-                        .size(48.dp)
-                        .clip(CircleShape)
-                        .background(Color.White.copy(alpha = 0.12f))
-                        .testTag("toggle_host_theme_button")
-                ) {
-                    Icon(
-                        imageVector = if (uiState.hostPrefs.hostDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
-                        contentDescription = "Toggle host theme",
-                        tint = Color.White
-                    )
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    IconButton(
+                        onClick = onOpenGuide,
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.14f))
+                            .testTag("open_features_guide_button")
+                    ) {
+                        Icon(
+                            imageVector = Icons.AutoMirrored.Filled.HelpOutline,
+                            contentDescription = "Open features and copy-paste guide",
+                            tint = Color.White
+                        )
+                    }
+                    IconButton(
+                        onClick = { onToggleHostDark(!uiState.hostPrefs.hostDarkTheme) },
+                        modifier = Modifier
+                            .size(48.dp)
+                            .clip(CircleShape)
+                            .background(Color.White.copy(alpha = 0.12f))
+                            .testTag("toggle_host_theme_button")
+                    ) {
+                        Icon(
+                            imageVector = if (uiState.hostPrefs.hostDarkTheme) Icons.Default.LightMode else Icons.Default.DarkMode,
+                            contentDescription = "Toggle host theme",
+                            tint = Color.White
+                        )
+                    }
                 }
             }
 

@@ -31,16 +31,21 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AutoFixHigh
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.Computer
 import androidx.compose.material.icons.filled.ContentCopy
 import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Key
+import androidx.compose.material.icons.filled.KeyboardArrowDown
+import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.Person
+import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Shuffle
+import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material3.AlertDialog
@@ -64,10 +69,12 @@ import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
+import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
@@ -84,7 +91,10 @@ import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
 import com.example.viewmodel.BrowserTabState
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharedFlow
+import kotlinx.coroutines.launch
 import java.net.URLEncoder
 import kotlin.math.roundToInt
 
@@ -112,14 +122,19 @@ fun VirtualBrowserApp(
     syncInputMode: SyncInputMode = SyncInputMode.SMART_UNIQUE,
     activeFieldCategory: FormFieldCategory? = null,
     activeFieldEffectiveUnique: Boolean = true,
+    desktopMode: Boolean = false,
     webViewPool: MultiWebViewPool? = null,
     onEmitSync: (MultiSyncCommand) -> Unit = {},
     onToggleSyncInputMode: () -> Unit = {},
     onToggleActiveFieldUnique: () -> Unit = {},
     onFieldEvent: (fieldKey: String, selectorHint: String, category: FormFieldCategory, typedValue: String, isInputEvent: Boolean) -> Unit = { _, _, _, _, _ -> },
+    onChoiceEvent: (fieldKey: String, selectorHint: String, selectedValue: String, selectedIndex: Int, isChecked: Boolean, isCheckboxOrRadio: Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onFormSubmit: (selectorHint: String) -> Unit = {},
     onWebCopy: (String) -> Unit = {},
     onTriggerCopyAll: () -> Unit = {},
     onTriggerPasteAll: (pasteSameAsSource: Boolean) -> Unit = {},
+    onTriggerGrabOtp: () -> Unit = {},
+    onToggleDesktopMode: () -> Unit = {},
     onSavePassword: (String) -> Unit = {},
     onOpenTab: (String) -> Unit = {},
     onSwitchTab: (String) -> Unit = {},
@@ -127,6 +142,7 @@ fun VirtualBrowserApp(
     onSelectCountry: (IdentityCountry, applyToAll: Boolean) -> Unit = { _, _ -> },
     onTriggerSmartFill: () -> Unit = {},
     onShufflePersona: () -> Unit = {},
+    onWebViewportMeasured: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> },
     onPageLoaded: (url: String, tabId: String, title: String?) -> Unit = { _, _, _ -> },
     onPageError: (String?) -> Unit = {}
 ) {
@@ -163,28 +179,32 @@ fun VirtualBrowserApp(
     val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
     val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
     val currentCountry = IdentityCountry.fromNameOrCode(vm.personaCountry)
+    val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
+        VirtualIdentityCatalog.resolveGeoTimezone(vm)
+    }
     val customUserAgent = remember(
         vm.androidVersionApi,
         vm.deviceModelCode,
         vm.buildNumber,
         engine,
-        vm.browserSpoofEnabled
+        vm.browserSpoofEnabled,
+        desktopMode
     ) {
-        if (!vm.browserSpoofEnabled) null else buildUserAgent(vm, androidVer, engine)
+        if (!vm.browserSpoofEnabled && !desktopMode) null else buildUserAgent(vm, androidVer, engine, desktopMode)
     }
-    val spoofScript = remember(vm, androidVer, resolution, engine, customUserAgent) {
-        if (!vm.browserSpoofEnabled || customUserAgent == null) ""
-        else buildFingerprintShimJs(vm, androidVer, resolution, engine, customUserAgent)
+    val customHeaders = remember(vm, androidVer, engine, desktopMode) {
+        if (!vm.browserSpoofEnabled && !desktopMode) emptyMap()
+        else buildBrowserClientHints(vm, androidVer, engine, desktopMode)
     }
-    val customHeaders = remember(vm, androidVer, engine) {
-        if (!vm.browserSpoofEnabled) emptyMap()
-        else buildBrowserClientHints(vm, androidVer, engine)
+
+    LaunchedEffect(vm, currentTab.tabId, engine, desktopMode) {
+        activePool.syncVmIdentityIfChanged(vm, currentTab.tabId, engine, desktopMode)
     }
 
     // Isolate cookies/storage when switching VMs in single-VM mode
     LaunchedEffect(vm.id, isMultiInstance) {
         if (!isMultiInstance && BrowserSessionTracker.lastVmId != -1L && BrowserSessionTracker.lastVmId != vm.id) {
-            wipeBrowserSession(webViewRef)
+            wipeBrowserSession(webViewRef, vm.id, wipeGlobalCookies = true)
         }
         BrowserSessionTracker.lastVmId = vm.id
     }
@@ -212,56 +232,83 @@ fun VirtualBrowserApp(
         }
     }
 
-    // Keep synced when background tab URL changes via Master Bar broadcast
+    // Keep address bar in sync when Master Bar changes tab URL without causing redirect loops
     LaunchedEffect(currentTab.url, currentTab.tabId, vm.id) {
         if (currentTab.url.isNotBlank() && currentTab.url != currentUrl) {
             val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
             val existingWebUrl = wv?.url
             currentUrl = currentTab.url
             addressInput = currentTab.url
-            if (existingWebUrl != currentTab.url) {
+            if (existingWebUrl.isNullOrBlank() || existingWebUrl == "about:blank") {
                 wv?.loadUrl(currentTab.url, customHeaders)
             }
         }
     }
 
-    // Receive live sync commands for Front Stage WebView
-    LaunchedEffect(syncEvents, vm.id, currentTab.tabId, syncAllEnabled, syncInputMode, virtualClipboard) {
+    val latestTabState = rememberUpdatedState(currentTab)
+    val latestSyncAll = rememberUpdatedState(syncAllEnabled)
+    val latestSyncMode = rememberUpdatedState(syncInputMode)
+    val latestClipboard = rememberUpdatedState(virtualClipboard)
+    val latestHeaders = rememberUpdatedState(customHeaders)
+    val latestVm = rememberUpdatedState(vm)
+
+    val latestViewportCallback = rememberUpdatedState(onWebViewportMeasured)
+    var lastViewportPx by remember { mutableStateOf(0 to 0) }
+
+    // Persistent collector for Front Stage WebView sync commands
+    LaunchedEffect(syncEvents, vm.id) {
         val flow = syncEvents ?: return@LaunchedEffect
         flow.collect { cmd ->
+            val curTab = latestTabState.value
+            val curSyncAll = latestSyncAll.value
+            val curSyncMode = latestSyncMode.value
+            val curClipboard = latestClipboard.value
+            val curVm = latestVm.value
+            if (cmd.targetVmId != null && cmd.targetVmId != curVm.id) return@collect
+            val isDirectTarget = cmd.targetVmId == curVm.id
             val targetTab = when (cmd) {
-                is MultiSyncCommand.NavigateUrl -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.BrowserBack -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.BrowserReload -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.BrowserWipe -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.BrowserScroll -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.BrowserTap -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.CopySelection -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.SmartPasteSync -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.SmartInputSync -> cmd.tabId ?: currentTab.tabId
-                is MultiSyncCommand.SmartAutoFillForm -> cmd.tabId ?: currentTab.tabId
-                else -> currentTab.tabId
+                is MultiSyncCommand.NavigateUrl -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.BrowserBack -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.BrowserReload -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.BrowserWipe -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.BrowserScroll -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.BrowserTap -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.CopySelection -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.SmartPasteSync -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.SmartInputSync -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.SmartAutoFillForm -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.SmartChoiceSync -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.FormSubmitSync -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.ExtractOtpSync -> cmd.tabId ?: curTab.tabId
+                is MultiSyncCommand.ToggleDesktopMode -> cmd.tabId ?: curTab.tabId
+                else -> curTab.tabId
             }
-            val wv = activePool.getWebView(vm.id, targetTab) ?: webViewRef ?: return@collect
+            val wv = activePool.getWebView(curVm.id, targetTab) ?: webViewRef ?: return@collect
 
             if (cmd is MultiSyncCommand.SmartAutoFillForm) {
-                if (cmd.includeFrontVm || cmd.sourceVmId != vm.id) {
-                    wv.evaluateJavascript(BrowserFormScripts.buildSmartAutoFillJs(vm), null)
+                if (isDirectTarget || cmd.includeFrontVm || cmd.sourceVmId != curVm.id) {
+                    wv.evaluateJavascript(BrowserFormScripts.buildSmartAutoFillJs(curVm), null)
                 }
                 return@collect
             }
             if (cmd is MultiSyncCommand.CopySelection) {
-                if (cmd.sourceVmId == vm.id || syncAllEnabled) {
+                if (isDirectTarget || cmd.sourceVmId == curVm.id || curSyncAll) {
                     wv.evaluateJavascript("window.__dsCopyCurrentContext && window.__dsCopyCurrentContext();", null)
                 }
                 return@collect
             }
+            if (cmd is MultiSyncCommand.ExtractOtpSync) {
+                if (isDirectTarget || cmd.sourceVmId == curVm.id || curSyncAll) {
+                    wv.evaluateJavascript("window.__dsExtractOtpAndCopy && window.__dsExtractOtpAndCopy();", null)
+                }
+                return@collect
+            }
             if (cmd is MultiSyncCommand.SmartPasteSync) {
-                if (cmd.sourceVmId == vm.id || syncAllEnabled) {
+                if (isDirectTarget || cmd.sourceVmId == curVm.id || curSyncAll) {
                     val toPaste = if (cmd.pasteSameAsSource) {
                         cmd.fallbackClipboard
                     } else {
-                        VirtualIdentityCatalog.resolveClipboardForPaste(virtualClipboard, cmd.fallbackClipboard)
+                        VirtualIdentityCatalog.resolveClipboardForPaste(curClipboard, cmd.fallbackClipboard)
                     }
                     wv.evaluateJavascript(
                         BrowserFormScripts.buildApplySyncedInputJs(cmd.selectorHint, cmd.category, toPaste, "#A78BFA"),
@@ -270,18 +317,24 @@ fun VirtualBrowserApp(
                 }
                 return@collect
             }
+            if (cmd is MultiSyncCommand.ToggleDesktopMode) {
+                if (isDirectTarget || curSyncAll) {
+                    activePool.syncVmIdentityIfChanged(curVm, targetTab, engine, cmd.desktopMode)
+                }
+                return@collect
+            }
 
-            if (!syncAllEnabled || cmd.sourceVmId == vm.id) return@collect
+            if (!isDirectTarget && (!curSyncAll || cmd.sourceVmId == curVm.id)) return@collect
             when (cmd) {
                 is MultiSyncCommand.NavigateUrl -> navigateTo(cmd.url, emitSync = false)
                 is MultiSyncCommand.BrowserBack -> if (wv.canGoBack()) wv.goBack()
                 is MultiSyncCommand.BrowserReload -> wv.reload()
                 is MultiSyncCommand.BrowserWipe -> {
-                    wipeBrowserSession(wv)
-                    wv.loadUrl(currentUrl, customHeaders)
+                    wipeBrowserSession(wv, curVm.id, wipeGlobalCookies = false)
+                    wv.loadUrl(currentUrl, latestHeaders.value)
                 }
                 is MultiSyncCommand.BrowserScroll -> {
-                    activePool.markScrollSuppressed(vm.id, targetTab, System.currentTimeMillis() + 350L)
+                    activePool.markScrollSuppressed(curVm.id, targetTab, System.currentTimeMillis() + 350L)
                     wv.evaluateJavascript(
                         "window.scrollTo({ top: Math.max(0, (document.documentElement.scrollHeight - window.innerHeight) * ${cmd.fractionY}), behavior: 'auto' });",
                         null
@@ -289,23 +342,45 @@ fun VirtualBrowserApp(
                 }
                 is MultiSyncCommand.BrowserTap -> {
                     wv.evaluateJavascript(
-                        BrowserFormScripts.buildSmartTapJs(cmd.normX, cmd.normY, cmd.selectorHint),
+                        BrowserFormScripts.buildSmartTapJs(
+                            normX = cmd.normX,
+                            normY = cmd.normY,
+                            selectorHint = cmd.selectorHint,
+                            domPath = cmd.domPath,
+                            targetText = cmd.targetText,
+                            targetTag = cmd.targetTag
+                        ),
                         null
                     )
                 }
                 is MultiSyncCommand.SmartInputSync -> {
                     val resolvedVal = VirtualIdentityCatalog.resolveSyncedInputValue(
-                        targetVm = vm,
+                        targetVm = curVm,
                         sourceVmId = cmd.sourceVmId,
                         category = cmd.category,
                         rawTypedValue = cmd.rawValue,
-                        syncMode = syncInputMode,
+                        syncMode = curSyncMode,
                         perFieldUniqueOverride = cmd.overrideUnique
                     )
                     wv.evaluateJavascript(
                         BrowserFormScripts.buildApplySyncedInputJs(cmd.selectorHint, cmd.category, resolvedVal),
                         null
                     )
+                }
+                is MultiSyncCommand.SmartChoiceSync -> {
+                    wv.evaluateJavascript(
+                        BrowserFormScripts.buildApplyChoiceJs(
+                            selectorHint = cmd.selectorHint,
+                            selectedValue = cmd.selectedValue,
+                            selectedIndex = cmd.selectedIndex,
+                            isChecked = cmd.isChecked,
+                            isCheckboxOrRadio = cmd.isCheckboxOrRadio
+                        ),
+                        null
+                    )
+                }
+                is MultiSyncCommand.FormSubmitSync -> {
+                    wv.evaluateJavascript(BrowserFormScripts.buildFormSubmitJs(cmd.selectorHint), null)
                 }
                 else -> {}
             }
@@ -472,8 +547,8 @@ fun VirtualBrowserApp(
                     IconButton(
                         onClick = {
                             val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
-                            wipeBrowserSession(wv)
-                            onShowMessage("Cookies & browser fingerprint cache wiped")
+                            wipeBrowserSession(wv, vm.id, wipeGlobalCookies = !isMultiInstance)
+                            onShowMessage("VM #${vm.id} storage & cache wiped")
                             wv?.loadUrl(currentUrl, customHeaders)
                             if (isMultiInstance && syncAllEnabled) {
                                 onEmitSync(MultiSyncCommand.BrowserWipe(vm.id, tabId = currentTab.tabId))
@@ -521,7 +596,7 @@ fun VirtualBrowserApp(
                         ) {
                             Icon(Icons.Default.Public, contentDescription = "Select Country", tint = Color(0xFF38BDF8), modifier = Modifier.size(13.dp))
                             Text(
-                                text = currentCountry.code,
+                                text = "${currentCountry.code} · ${geo.gmtLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFF38BDF8)
@@ -576,6 +651,100 @@ fun VirtualBrowserApp(
                                 color = Color(0xFFC4B5FD)
                             )
                         }
+                    }
+
+                    // Grab OTP Chip (extracts verification code from Temp Mail / page)
+                    Surface(
+                        onClick = {
+                            if (isMultiInstance) {
+                                onTriggerGrabOtp()
+                            } else {
+                                val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
+                                wv?.evaluateJavascript("window.__dsExtractOtpAndCopy && window.__dsExtractOtpAndCopy();", null)
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF06B6D4).copy(alpha = 0.18f),
+                        border = BorderStroke(1.dp, Color(0xFF22D3EE)),
+                        modifier = Modifier.testTag("browser_grab_otp_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.Pin, contentDescription = "Grab OTP", tint = Color(0xFF22D3EE), modifier = Modifier.size(13.dp))
+                            Text("Grab OTP", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color(0xFF22D3EE))
+                        }
+                    }
+
+                    // Desktop / Mobile View Mode Toggle
+                    val modeColor = if (desktopMode) Color(0xFFF472B6) else Color(0xFF94A3B8)
+                    Surface(
+                        onClick = onToggleDesktopMode,
+                        shape = RoundedCornerShape(10.dp),
+                        color = modeColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, modeColor),
+                        modifier = Modifier.testTag("browser_desktop_toggle_btn")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(
+                                imageVector = if (desktopMode) Icons.Default.Computer else Icons.Default.Smartphone,
+                                contentDescription = if (desktopMode) "Desktop Site ON" else "Mobile Site ON",
+                                tint = modeColor,
+                                modifier = Modifier.size(13.dp)
+                            )
+                            Text(
+                                text = if (desktopMode) "Desktop" else "Mobile",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = modeColor
+                            )
+                        }
+                    }
+
+                    // Quick Scroll Top & Bottom Buttons
+                    Surface(
+                        onClick = {
+                            val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
+                            wv?.evaluateJavascript("window.scrollTo({ top: 0, behavior: 'smooth' });", null)
+                            if (isMultiInstance && syncAllEnabled) {
+                                onEmitSync(MultiSyncCommand.BrowserScroll(vm.id, 0f, tabId = currentTab.tabId))
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = textColor.copy(alpha = 0.08f),
+                        modifier = Modifier.testTag("browser_scroll_top_btn")
+                    ) {
+                        Icon(
+                            Icons.Default.KeyboardArrowUp,
+                            contentDescription = "Scroll to Top",
+                            tint = textColor,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp).size(15.dp)
+                        )
+                    }
+                    Surface(
+                        onClick = {
+                            val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
+                            wv?.evaluateJavascript("window.scrollTo({ top: Math.max(0, document.documentElement.scrollHeight - window.innerHeight), behavior: 'smooth' });", null)
+                            if (isMultiInstance && syncAllEnabled) {
+                                onEmitSync(MultiSyncCommand.BrowserScroll(vm.id, 1f, tabId = currentTab.tabId))
+                            }
+                        },
+                        shape = RoundedCornerShape(10.dp),
+                        color = textColor.copy(alpha = 0.08f),
+                        modifier = Modifier.testTag("browser_scroll_bottom_btn")
+                    ) {
+                        Icon(
+                            Icons.Default.KeyboardArrowDown,
+                            contentDescription = "Scroll to Bottom",
+                            tint = textColor,
+                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 5.dp).size(15.dp)
+                        )
                     }
 
                     // Smart Auto-Fill All Fields + Dropdowns + Checkboxes
@@ -683,6 +852,8 @@ fun VirtualBrowserApp(
                     }
 
                     listOf(
+                        "Google Maps" to "https://www.google.com/maps/@${geo.latitude},${geo.longitude},13z?hl=${geo.jsLocaleTag}&gl=${currentCountry.code}",
+                        "Time & TZ" to "https://time.is",
                         "10MinMail" to "https://10minutemail.com",
                         "TempMail" to "https://temp-mail.org",
                         "MyDevice.io" to "https://mydevice.io",
@@ -754,7 +925,21 @@ fun VirtualBrowserApp(
             )
         }
 
-        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+        Box(
+            modifier = Modifier
+                .weight(1f)
+                .fillMaxWidth()
+                .onSizeChanged { size ->
+                    if (size.width > 0 && size.height > 0) {
+                        if (kotlin.math.abs(size.width - lastViewportPx.first) > 4 ||
+                            kotlin.math.abs(size.height - lastViewportPx.second) > 4
+                        ) {
+                            lastViewportPx = size.width to size.height
+                            latestViewportCallback.value(size.width, size.height)
+                        }
+                    }
+                }
+        ) {
             key(vm.id, currentTab.tabId, engine) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
@@ -764,8 +949,10 @@ fun VirtualBrowserApp(
                             vm = vm,
                             tabId = currentTab.tabId,
                             engine = engine,
+                            desktopMode = desktopMode,
                             initialUrl = currentTab.url,
                             isSyncSource = isMultiInstance,
+                            allowAudio = true,
                             syncAllEnabled = syncAllEnabled,
                             onEmitSync = onEmitSync,
                             onPageLoaded = { url, title ->
@@ -776,7 +963,9 @@ fun VirtualBrowserApp(
                             onPageError = onPageError,
                             onProgressChanged = { loadProgress = it },
                             onFieldEvent = onFieldEvent,
-                            onWebCopy = onWebCopy
+                            onWebCopy = onWebCopy,
+                            onChoiceEvent = onChoiceEvent,
+                            onFormSubmit = onFormSubmit
                         )
                         wv.url?.takeIf { it.isNotBlank() }?.let { loaded ->
                             currentUrl = loaded
@@ -797,7 +986,7 @@ fun VirtualBrowserApp(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Generates 100+ country-specific names, addresses, postal codes & phones.",
+                        text = "Applies 100+ local names, addresses, phones, matching IANA Timezone, Date/Time & Google Maps GPS coordinates.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -812,7 +1001,7 @@ fun VirtualBrowserApp(
                                     showCountryDialog = false
                                     onSelectCountry(country, isMultiInstance && syncAllEnabled)
                                 },
-                                label = { Text("${country.code} · ${country.displayName}") }
+                                label = { Text("${country.code} · ${country.displayName} (${country.defaultTimeZoneId})") }
                             )
                         }
                     }
@@ -830,7 +1019,9 @@ fun VirtualBrowserApp(
             title = { Text("${vm.name} Saved Vault") },
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text("Country: ${vm.personaCountry}", style = MaterialTheme.typography.labelMedium, color = accent)
+                    Text("Country: ${vm.personaCountry} · ${geo.jsLocaleTag}", style = MaterialTheme.typography.labelMedium, color = accent)
+                    Text("Timezone: ${geo.timeZoneId} (${geo.gmtLabel})", style = MaterialTheme.typography.bodySmall, color = Color(0xFF38BDF8))
+                    Text("Maps GPS: ${geo.latitude}, ${geo.longitude} (${geo.city})", style = MaterialTheme.typography.bodySmall, color = Color(0xFF34D399))
                     Text("Name: ${vm.personaFullName}", style = MaterialTheme.typography.bodySmall)
                     Text("Email: ${vm.personaEmail}", style = MaterialTheme.typography.bodySmall)
                     Text("Phone: ${vm.personaPhone}", style = MaterialTheme.typography.bodySmall)
@@ -854,21 +1045,45 @@ fun VirtualBrowserApp(
     }
 }
 
-private fun wipeBrowserSession(webView: WebView?) {
+private fun wipeBrowserSession(
+    webView: WebView?,
+    vmId: Long = -1L,
+    wipeGlobalCookies: Boolean = true
+) {
     runCatching {
-        CookieManager.getInstance().removeAllCookies(null)
-        CookieManager.getInstance().flush()
-        WebStorage.getInstance().deleteAllData()
+        if (vmId > 0L) {
+            webView?.evaluateJavascript("window.__dsWipeVmStorage && window.__dsWipeVmStorage();", null)
+        }
         webView?.clearCache(true)
         webView?.clearHistory()
+        if (wipeGlobalCookies) {
+            CoroutineScope(Dispatchers.IO).launch {
+                runCatching {
+                    CookieManager.getInstance().removeAllCookies(null)
+                    CookieManager.getInstance().flush()
+                }
+            }
+            WebStorage.getInstance().deleteAllData()
+        }
     }
 }
 
 fun buildUserAgent(
     vm: VirtualDeviceEntity,
     ver: VirtualAndroidVersion,
-    engine: VirtualBrowserEngine
+    engine: VirtualBrowserEngine,
+    desktopMode: Boolean = false
 ): String {
+    if (desktopMode) {
+        return when (engine) {
+            VirtualBrowserEngine.FIREFOX ->
+                "Mozilla/5.0 (X11; Linux x86_64; rv:${engine.majorVersion}) Gecko/20100101 Firefox/${engine.majorVersion}"
+            VirtualBrowserEngine.BRAVE ->
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Brave/${engine.majorVersion}"
+            else ->
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${engine.majorVersion} Safari/537.36"
+        }
+    }
     val model = vm.deviceModelCode.ifBlank { vm.deviceModel }
     return when (engine) {
         VirtualBrowserEngine.CHROME ->
@@ -887,22 +1102,32 @@ internal fun buildFingerprintShimJs(
     ver: VirtualAndroidVersion,
     res: ResolutionPreset,
     engine: VirtualBrowserEngine,
-    ua: String
+    ua: String,
+    desktopMode: Boolean = false
 ): String {
-    val dpr = (vm.dpiScale / 160f).coerceIn(1.25f, 4.0f)
-    val cssWidth = (res.widthPx / dpr).roundToInt().coerceAtLeast(320)
-    val cssHeight = (res.heightPx / dpr).roundToInt().coerceAtLeast(560)
+    val dpr = if (desktopMode) 1.0f else (vm.dpiScale / 160f).coerceIn(1.25f, 4.0f)
+    val cssWidth = if (desktopMode) 1366 else (res.widthPx / dpr).roundToInt().coerceAtLeast(320)
+    val cssHeight = if (desktopMode) 768 else (res.heightPx / dpr).roundToInt().coerceAtLeast(560)
     val deviceMem = when {
         vm.ramGb >= 8 -> 8
         vm.ramGb >= 4 -> 4
         vm.ramGb >= 2 -> 2
         else -> 1
     }
+    val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
+    val jsTimezoneOffset = -geo.utcOffsetMinutes
     val safeUa = ua.replace("\"", "\\\"")
     val safeModel = vm.deviceModelCode.ifBlank { vm.deviceModel }.replace("\"", "\\\"")
     val safeGpuVendor = vm.gpuVendor.replace("\"", "\\\"")
     val safeGpuRenderer = vm.gpuRenderer.replace("\"", "\\\"")
+    val safeTz = geo.timeZoneId.replace("\"", "\\\"")
+    val safeLocale = geo.jsLocaleTag.replace("\"", "\\\"")
     val major = engine.majorVersion.substringBefore('.')
+    val vmNoiseSeed = ((vm.id.coerceAtLeast(1L) * 37L) % 97L + 3L).toInt()
+    val batteryLevelFrac = (vm.batteryLevel.coerceIn(5, 100) / 100.0)
+    val isChargingBool = if (vm.isCharging) "true" else "false"
+    val downlinkMbps = String.format(java.util.Locale.US, "%.1f", 18.0 + ((vm.id % 9) * 3.5))
+    val rttMs = 35 + ((vm.id % 6) * 8)
 
     return """
         (function() {
@@ -912,48 +1137,349 @@ internal fun buildFingerprintShimJs(
                         Object.defineProperty(obj, prop, { get: getter, configurable: true });
                     } catch(e) {}
                 };
+                window.__dsVmStoragePrefix = "ds_vm_${vm.id}::";
+                window.__dsNoiseSeed = $vmNoiseSeed;
+                window.__dsGeoConfig = {
+                    tz: "$safeTz",
+                    offsetMin: ${geo.utcOffsetMinutes},
+                    jsOffsetMin: $jsTimezoneOffset,
+                    locale: "$safeLocale",
+                    languages: ["$safeLocale", "en-US", "en"],
+                    lat: ${geo.latitude},
+                    lng: ${geo.longitude},
+                    accuracy: 16.0
+                };
+                window.__dsBatteryConfig = {
+                    charging: $isChargingBool,
+                    chargingTime: ${if (vm.isCharging) 1800 else "Infinity"},
+                    dischargingTime: ${if (vm.isCharging) "Infinity" else 14400},
+                    level: $batteryLevelFrac
+                };
                 def(navigator, 'userAgent', () => "$safeUa");
                 def(navigator, 'appVersion', () => "${safeUa.removePrefix("Mozilla/")}");
-                def(navigator, 'platform', () => "Linux armv81");
+                def(navigator, 'platform', () => "${if (desktopMode) "Linux x86_64" else "Linux armv81"}");
                 def(navigator, 'hardwareConcurrency', () => ${vm.cpuCores});
                 def(navigator, 'deviceMemory', () => $deviceMem);
+                def(navigator, 'maxTouchPoints', () => ${if (desktopMode) 0 else 5});
                 def(navigator, 'vendor', () => "${if (engine == VirtualBrowserEngine.FIREFOX) "" else "Google Inc."}");
+                def(navigator, 'language', () => window.__dsGeoConfig.locale);
+                def(navigator, 'languages', () => window.__dsGeoConfig.languages.slice());
                 const uaDataObj = {
                     brands: [
                         { brand: "${engine.uaBrandName}", version: "$major" },
                         { brand: "Chromium", version: "131" }
                     ],
-                    mobile: true,
-                    platform: "Android",
+                    mobile: ${!desktopMode},
+                    platform: "${if (desktopMode) "Linux" else "Android"}",
                     getHighEntropyValues: function(hints) {
                         return Promise.resolve({
                             brands: this.brands,
-                            mobile: true,
-                            platform: "Android",
-                            platformVersion: "${ver.versionNumber}",
-                            model: "$safeModel",
-                            architecture: "arm",
+                            mobile: ${!desktopMode},
+                            platform: "${if (desktopMode) "Linux" else "Android"}",
+                            platformVersion: "${if (desktopMode) "6.6.0" else ver.versionNumber}",
+                            model: "${if (desktopMode) "" else safeModel}",
+                            architecture: "${if (desktopMode) "x86" else "arm"}",
                             bitness: "64",
                             uaFullVersion: "${engine.majorVersion}"
                         });
                     },
-                    toJSON: function() { return { brands: this.brands, mobile: true, platform: "Android" }; }
+                    toJSON: function() { return { brands: this.brands, mobile: ${!desktopMode}, platform: "${if (desktopMode) "Linux" else "Android"}" }; }
                 };
                 def(navigator, 'userAgentData', () => uaDataObj);
+                def(navigator, 'connection', () => ({
+                    effectiveType: '4g',
+                    type: 'wifi',
+                    downlink: $downlinkMbps,
+                    rtt: $rttMs,
+                    saveData: false
+                }));
+                if (typeof navigator.getBattery === 'function' || !('getBattery' in navigator)) {
+                    navigator.getBattery = function() {
+                        const b = window.__dsBatteryConfig || { charging: false, chargingTime: Infinity, dischargingTime: 14400, level: 0.85 };
+                        return Promise.resolve({
+                            charging: b.charging,
+                            chargingTime: b.chargingTime,
+                            dischargingTime: b.dischargingTime,
+                            level: b.level,
+                            onchargingchange: null,
+                            onlevelchange: null,
+                            addEventListener: function() {},
+                            removeEventListener: function() {}
+                        });
+                    };
+                }
                 def(window, 'devicePixelRatio', () => $dpr);
                 def(screen, 'width', () => $cssWidth);
                 def(screen, 'height', () => $cssHeight);
                 def(screen, 'availWidth', () => $cssWidth);
                 def(screen, 'availHeight', () => $cssHeight);
-                const patchWebGl = (proto) => {
-                    if (!proto || proto.__dsPatched) return;
-                    const orig = proto.getParameter;
-                    proto.getParameter = function(p) {
-                        if (p === 37445) return "$safeGpuVendor";
-                        if (p === 37446) return "$safeGpuRenderer";
-                        return orig.apply(this, arguments);
+
+                // Per-VM Partitioned localStorage / sessionStorage namespace
+                if (!window.__dsStoragePatched && window.Storage && window.Storage.prototype) {
+                    window.__dsStoragePatched = true;
+                    const SP = window.Storage.prototype;
+                    const origGet = SP.getItem;
+                    const origSet = SP.setItem;
+                    const origRemove = SP.removeItem;
+                    const origClear = SP.clear;
+                    const origKey = SP.key;
+
+                    const getPrefix = () => window.__dsVmStoragePrefix || "ds_vm_1::";
+                    const pKey = (k) => getPrefix() + String(k);
+
+                    SP.getItem = function(k) {
+                        const raw = origGet.call(this, pKey(k));
+                        return raw !== null ? raw : origGet.call(this, k);
                     };
-                    proto.__dsPatched = true;
+                    SP.setItem = function(k, v) {
+                        return origSet.call(this, pKey(k), String(v));
+                    };
+                    SP.removeItem = function(k) {
+                        origRemove.call(this, pKey(k));
+                        origRemove.call(this, k);
+                    };
+                    SP.clear = function() {
+                        try {
+                            const pref = getPrefix();
+                            const toDel = [];
+                            for (let i = 0; i < this.length; i++) {
+                                const name = origKey.call(this, i);
+                                if (name && name.startsWith(pref)) toDel.push(name);
+                            }
+                            toDel.forEach((n) => origRemove.call(this, n));
+                        } catch(e) { origClear.call(this); }
+                    };
+                    window.__dsWipeVmStorage = () => {
+                        try { window.localStorage.clear(); } catch(e) {}
+                        try { window.sessionStorage.clear(); } catch(e) {}
+                    };
+                }
+
+                // Deterministic Canvas + AudioContext Micro-Noise & WebRTC Leak Guard
+                if (!window.__dsAntiDetectPatched) {
+                    window.__dsAntiDetectPatched = true;
+
+                    if (window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype.getImageData) {
+                        const origGetImage = CanvasRenderingContext2D.prototype.getImageData;
+                        CanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh) {
+                            const img = origGetImage.apply(this, arguments);
+                            try {
+                                if (img && img.data && img.data.length >= 4) {
+                                    const s = (window.__dsNoiseSeed || 7) % 3;
+                                    img.data[0] = (img.data[0] ^ s) & 0xFF;
+                                }
+                            } catch(e) {}
+                            return img;
+                        };
+                    }
+                    if (window.HTMLCanvasElement && HTMLCanvasElement.prototype.toDataURL) {
+                        const origToDataUrl = HTMLCanvasElement.prototype.toDataURL;
+                        HTMLCanvasElement.prototype.toDataURL = function() {
+                            try {
+                                const ctx = this.getContext && this.getContext('2d');
+                                if (ctx && this.width > 0 && this.height > 0) {
+                                    const px = ctx.getImageData(0, 0, 1, 1);
+                                    const shift = ((window.__dsNoiseSeed || 5) % 2) === 0 ? 1 : -1;
+                                    px.data[3] = Math.max(0, Math.min(255, px.data[3] + shift));
+                                    ctx.putImageData(px, 0, 0);
+                                }
+                            } catch(e) {}
+                            return origToDataUrl.apply(this, arguments);
+                        };
+                    }
+
+                    if (window.AudioBuffer && AudioBuffer.prototype.getChannelData) {
+                        const origChan = AudioBuffer.prototype.getChannelData;
+                        AudioBuffer.prototype.getChannelData = function(channel) {
+                            const arr = origChan.apply(this, arguments);
+                            try {
+                                if (arr && arr.length > 0 && !arr.__dsJit) {
+                                    arr[0] = arr[0] + (((window.__dsNoiseSeed || 5) % 10) * 1e-7);
+                                    arr.__dsJit = true;
+                                }
+                            } catch(e) {}
+                            return arr;
+                        };
+                    }
+
+                    const origRTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
+                    if (origRTC) {
+                        const WrappedRTC = function(config, constraints) {
+                            const safeCfg = Object.assign({}, config || {});
+                            safeCfg.iceTransportPolicy = 'relay';
+                            const pc = new origRTC(safeCfg, constraints);
+                            return pc;
+                        };
+                        WrappedRTC.prototype = origRTC.prototype;
+                        if (window.RTCPeerConnection) window.RTCPeerConnection = WrappedRTC;
+                        if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = WrappedRTC;
+                    }
+                }
+
+                if (!window.__dsGeoTimePatched) {
+                    window.__dsGeoTimePatched = true;
+                    const OrigDTF = window.Intl && window.Intl.DateTimeFormat;
+                    const origToString = Date.prototype.toString;
+                    const origToDateString = Date.prototype.toDateString;
+                    const origToTimeString = Date.prototype.toTimeString;
+                    const origToLocaleString = Date.prototype.toLocaleString;
+                    const origToLocaleDateString = Date.prototype.toLocaleDateString;
+                    const origToLocaleTimeString = Date.prototype.toLocaleTimeString;
+
+                    const formatGmtTag = (offsetMin) => {
+                        const sign = offsetMin >= 0 ? '+' : '-';
+                        const abs = Math.abs(offsetMin);
+                        const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+                        const mm = String(abs % 60).padStart(2, '0');
+                        return 'GMT' + sign + hh + mm;
+                    };
+
+                    const extractParts = (dateObj, tz) => {
+                        const dtf = new OrigDTF('en-US', {
+                            timeZone: tz,
+                            weekday: 'short', month: 'short', day: '2-digit', year: 'numeric',
+                            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
+                        });
+                        const out = {};
+                        dtf.formatToParts(dateObj).forEach(p => { out[p.type] = p.value; });
+                        if (out.hour === '24') out.hour = '00';
+                        return out;
+                    };
+
+                    Date.prototype.getTimezoneOffset = function() {
+                        return window.__dsGeoConfig.jsOffsetMin;
+                    };
+
+                    if (OrigDTF) {
+                        const PatchedDTF = function(locales, options) {
+                            const cfg = window.__dsGeoConfig;
+                            const nextLoc = locales !== undefined ? locales : cfg.locale;
+                            const nextOpts = Object.assign({}, options || {});
+                            if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                            return new OrigDTF(nextLoc, nextOpts);
+                        };
+                        PatchedDTF.prototype = OrigDTF.prototype;
+                        if (OrigDTF.supportedLocalesOf) {
+                            PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+                        }
+                        try {
+                            Object.defineProperty(window.Intl, 'DateTimeFormat', {
+                                value: PatchedDTF, configurable: true, writable: true
+                            });
+                        } catch(e) {
+                            window.Intl.DateTimeFormat = PatchedDTF;
+                        }
+
+                        Date.prototype.toLocaleString = function(locales, options) {
+                            try {
+                                const cfg = window.__dsGeoConfig;
+                                const nextOpts = Object.assign({}, options || {});
+                                if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                                return origToLocaleString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
+                            } catch(e) { return origToLocaleString.apply(this, arguments); }
+                        };
+                        Date.prototype.toLocaleDateString = function(locales, options) {
+                            try {
+                                const cfg = window.__dsGeoConfig;
+                                const nextOpts = Object.assign({}, options || {});
+                                if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                                return origToLocaleDateString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
+                            } catch(e) { return origToLocaleDateString.apply(this, arguments); }
+                        };
+                        Date.prototype.toLocaleTimeString = function(locales, options) {
+                            try {
+                                const cfg = window.__dsGeoConfig;
+                                const nextOpts = Object.assign({}, options || {});
+                                if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                                return origToLocaleTimeString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
+                            } catch(e) { return origToLocaleTimeString.apply(this, arguments); }
+                        };
+                        Date.prototype.toDateString = function() {
+                            try {
+                                if (isNaN(this.getTime())) return origToDateString.call(this);
+                                const p = extractParts(this, window.__dsGeoConfig.tz);
+                                return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year;
+                            } catch(e) { return origToDateString.call(this); }
+                        };
+                        Date.prototype.toTimeString = function() {
+                            try {
+                                if (isNaN(this.getTime())) return origToTimeString.call(this);
+                                const cfg = window.__dsGeoConfig;
+                                const p = extractParts(this, cfg.tz);
+                                return p.hour + ':' + p.minute + ':' + p.second + ' ' + formatGmtTag(cfg.offsetMin) + ' (' + cfg.tz + ')';
+                            } catch(e) { return origToTimeString.call(this); }
+                        };
+                        Date.prototype.toString = function() {
+                            try {
+                                if (isNaN(this.getTime())) return origToString.call(this);
+                                const cfg = window.__dsGeoConfig;
+                                const p = extractParts(this, cfg.tz);
+                                return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year + ' ' +
+                                    p.hour + ':' + p.minute + ':' + p.second + ' ' + formatGmtTag(cfg.offsetMin) + ' (' + cfg.tz + ')';
+                            } catch(e) { return origToString.call(this); }
+                        };
+                    }
+
+                    const makePosition = () => {
+                        const c = window.__dsGeoConfig;
+                        return {
+                            coords: {
+                                latitude: c.lat,
+                                longitude: c.lng,
+                                altitude: 28.0,
+                                accuracy: c.accuracy || 16.0,
+                                altitudeAccuracy: 8.0,
+                                heading: null,
+                                speed: null
+                            },
+                            timestamp: Date.now()
+                        };
+                    };
+                    const geoProxy = {
+                        getCurrentPosition: function(success) {
+                            if (typeof success === 'function') {
+                                setTimeout(() => { try { success(makePosition()); } catch(e) {} }, 50);
+                            }
+                        },
+                        watchPosition: function(success) {
+                            const watchId = Math.floor(Math.random() * 90000) + 1000;
+                            if (typeof success === 'function') {
+                                setTimeout(() => { try { success(makePosition()); } catch(e) {} }, 60);
+                            }
+                            return watchId;
+                        },
+                        clearWatch: function() {}
+                    };
+                    try {
+                        Object.defineProperty(navigator, 'geolocation', {
+                            get: () => geoProxy,
+                            configurable: true
+                        });
+                    } catch(e) {}
+
+                    if (navigator.permissions && navigator.permissions.query) {
+                        const origQuery = navigator.permissions.query.bind(navigator.permissions);
+                        navigator.permissions.query = function(desc) {
+                            if (desc && desc.name === 'geolocation') {
+                                return Promise.resolve({ state: 'granted', onchange: null });
+                            }
+                            return origQuery(desc);
+                        };
+                    }
+                }
+
+                const patchWebGl = (proto) => {
+                    if (!proto) return;
+                    if (!proto.__dsOrigGetParameter) {
+                        proto.__dsOrigGetParameter = proto.getParameter;
+                        proto.getParameter = function(p) {
+                            if (p === 37445) return window.__dsGpuVendor || "$safeGpuVendor";
+                            if (p === 37446) return window.__dsGpuRenderer || "$safeGpuRenderer";
+                            return proto.__dsOrigGetParameter.apply(this, arguments);
+                        };
+                    }
+                    window.__dsGpuVendor = "$safeGpuVendor";
+                    window.__dsGpuRenderer = "$safeGpuRenderer";
                 };
                 if (window.WebGLRenderingContext) patchWebGl(WebGLRenderingContext.prototype);
                 if (window.WebGL2RenderingContext) patchWebGl(WebGL2RenderingContext.prototype);

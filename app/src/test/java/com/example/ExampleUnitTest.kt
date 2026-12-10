@@ -9,14 +9,19 @@ import com.example.model.IdentityCountry
 import com.example.model.MultiSyncCommand
 import com.example.model.ResolutionPreset
 import com.example.model.SmoothnessMode
+import com.example.model.SyncDelayPreset
 import com.example.model.SyncInputMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.ui.virtualapps.buildAudioStreamGuardJs
+import com.example.ui.virtualapps.buildBrowserClientHints
+import com.example.ui.virtualapps.buildFingerprintShimJs
 import com.example.ui.virtualapps.buildUserAgent
 import com.example.viewmodel.BrowserTabState
+import com.example.viewmodel.DroidSpaceViewModel
 import com.example.viewmodel.MultiSessionState
 import com.example.viewmodel.RuntimeOsState
 import com.example.viewmodel.WorkerStatus
@@ -318,5 +323,249 @@ class ExampleUnitTest {
         )
         assertEquals("tab-1", pasteCmd.tabId)
         assertEquals("fallback@mail.com", pasteCmd.fallbackClipboard)
+    }
+
+    @Test
+    fun `staggered sync delay produces bounded non-simultaneous random delays per device`() {
+        assertEquals(SyncDelayPreset.FAST_2_4, SyncDelayPreset.INSTANT.next())
+        assertEquals(SyncDelayPreset.MEDIUM_2_10, SyncDelayPreset.FAST_2_4.next())
+        assertEquals(SyncDelayPreset.SLOW_5_15, SyncDelayPreset.MEDIUM_2_10.next())
+        assertEquals(SyncDelayPreset.INSTANT, SyncDelayPreset.SLOW_5_15.next())
+
+        // INSTANT always gives 0ms
+        assertEquals(0L, DroidSpaceViewModel.computeRandomVmDelayMs(SyncDelayPreset.INSTANT, 0, 8, 1))
+
+        // 2-10s preset distributes 8 devices into distinct staggered buckets within [2000ms, 10000ms]
+        val delays = (0 until 8).map { rank ->
+            DroidSpaceViewModel.computeRandomVmDelayMs(
+                preset = SyncDelayPreset.MEDIUM_2_10,
+                rank = rank,
+                totalTargets = 8,
+                waveSalt = 3
+            )
+        }
+        assertTrue(delays.all { it in 2000L..10000L })
+        assertEquals(8, delays.toSet().size)
+
+        // BrowserTap preserves DOM path, text, tag, and targetVmId routing
+        val tap = MultiSyncCommand.BrowserTap(
+            sourceVmId = 1L,
+            normX = 0.45f,
+            normY = 0.62f,
+            selectorHint = "button[type=\"submit\"]",
+            domPath = "#signup-form > div:nth-child(4) > button:nth-child(1)",
+            targetText = "Create Account",
+            targetTag = "BUTTON"
+        )
+        val targeted = tap.withTargetVm(7L) as MultiSyncCommand.BrowserTap
+        assertEquals(7L, targeted.targetVmId)
+        assertEquals("Create Account", targeted.targetText)
+        assertEquals("BUTTON", targeted.targetTag)
+        assertEquals("#signup-form > div:nth-child(4) > button:nth-child(1)", targeted.domPath)
+    }
+
+    @Test
+    fun `country selection aligns timezone offset locale headers and gps coordinates per vm`() {
+        val usVm = VirtualDeviceEntity(
+            id = 1L,
+            name = "US Node",
+            personaCountry = "United States",
+            personaCity = "New York",
+            personaState = "NY"
+        )
+        val usChicagoVm = VirtualDeviceEntity(
+            id = 2L,
+            name = "US Central",
+            personaCountry = "United States",
+            personaCity = "Chicago",
+            personaState = "IL"
+        )
+        val inVm1 = VirtualDeviceEntity(
+            id = 3L,
+            name = "India 1",
+            personaCountry = "India",
+            personaCity = "Bengaluru",
+            personaState = "Karnataka"
+        )
+        val inVm2 = VirtualDeviceEntity(
+            id = 4L,
+            name = "India 2",
+            personaCountry = "India",
+            personaCity = "Bengaluru",
+            personaState = "Karnataka"
+        )
+        val pkVm = VirtualDeviceEntity(
+            id = 5L,
+            name = "PK Node",
+            personaCountry = "Pakistan",
+            personaCity = "Lahore",
+            personaState = "Punjab"
+        )
+
+        val fixedWinterMs = 1768478400000L // Jan 15, 2026 UTC (standard time, deterministic)
+        val usGeo = VirtualIdentityCatalog.resolveGeoTimezone(usVm, fixedWinterMs)
+        val chicagoGeo = VirtualIdentityCatalog.resolveGeoTimezone(usChicagoVm, fixedWinterMs)
+        val inGeo1 = VirtualIdentityCatalog.resolveGeoTimezone(inVm1, fixedWinterMs)
+        val inGeo2 = VirtualIdentityCatalog.resolveGeoTimezone(inVm2, fixedWinterMs)
+        val pkGeo = VirtualIdentityCatalog.resolveGeoTimezone(pkVm, fixedWinterMs)
+
+        assertEquals("America/New_York", usGeo.timeZoneId)
+        assertEquals(-300, usGeo.utcOffsetMinutes)
+        assertEquals("UTC-5", usGeo.gmtLabel)
+        assertEquals("en-US", usGeo.jsLocaleTag)
+        assertTrue(usGeo.latitude in 40.0..41.5 && usGeo.longitude in -74.5..-73.5)
+
+        assertEquals("America/Chicago", chicagoGeo.timeZoneId)
+        assertEquals(-360, chicagoGeo.utcOffsetMinutes)
+
+        assertEquals("Asia/Kolkata", inGeo1.timeZoneId)
+        assertEquals(330, inGeo1.utcOffsetMinutes)
+        assertEquals("UTC+5:30", inGeo1.gmtLabel)
+        assertTrue(inGeo1.latitude in 12.5..13.5 && inGeo1.longitude in 77.0..78.0)
+
+        // Two VMs in the same city get slightly distinct GPS coordinates
+        assertTrue(inGeo1.latitude != inGeo2.latitude || inGeo1.longitude != inGeo2.longitude)
+
+        assertEquals("Asia/Karachi", pkGeo.timeZoneId)
+        assertEquals(300, pkGeo.utcOffsetMinutes)
+        assertEquals("UTC+5", pkGeo.gmtLabel)
+
+        val hints = buildBrowserClientHints(pkVm, VirtualAndroidVersion.ANDROID_15, VirtualBrowserEngine.CHROME)
+        assertEquals("en-PK,en-GB;q=0.9,en;q=0.8", hints["Accept-Language"])
+
+        val shim = buildFingerprintShimJs(
+            vm = pkVm,
+            ver = VirtualAndroidVersion.ANDROID_15,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = buildUserAgent(pkVm, VirtualAndroidVersion.ANDROID_15, VirtualBrowserEngine.CHROME)
+        )
+        assertTrue(shim.contains("\"Asia/Karachi\""))
+        assertTrue(shim.contains("navigator, 'geolocation'"))
+        assertTrue(shim.contains("Date.prototype.getTimezoneOffset"))
+    }
+
+    @Test
+    fun `anti detect shim isolates storage per vm and supports desktop mode ua and client hints`() {
+        val vmA = VirtualDeviceEntity(
+            id = 3L,
+            name = "Worker 3",
+            batteryLevel = 74,
+            isCharging = true,
+            personaCountry = "United Kingdom",
+            personaCity = "London"
+        )
+        val vmB = VirtualDeviceEntity(
+            id = 4L,
+            name = "Worker 4",
+            batteryLevel = 42,
+            isCharging = false,
+            personaCountry = "India",
+            personaCity = "Mumbai"
+        )
+        val ver = VirtualAndroidVersion.ANDROID_14
+
+        val mobileShim = buildFingerprintShimJs(
+            vm = vmA,
+            ver = ver,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = buildUserAgent(vmA, ver, VirtualBrowserEngine.CHROME, desktopMode = false),
+            desktopMode = false
+        )
+        assertTrue(mobileShim.contains("ds_vm_3::"))
+        assertTrue(mobileShim.contains("CanvasRenderingContext2D"))
+        assertTrue(mobileShim.contains("AudioBuffer"))
+        assertTrue(mobileShim.contains("getBattery"))
+        assertTrue(mobileShim.contains("iceTransportPolicy = 'relay'"))
+        assertTrue(mobileShim.contains("maxTouchPoints', () => 5"))
+
+        val vmBShim = buildFingerprintShimJs(
+            vm = vmB,
+            ver = ver,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = buildUserAgent(vmB, ver, VirtualBrowserEngine.CHROME, desktopMode = false),
+            desktopMode = false
+        )
+        assertTrue(vmBShim.contains("ds_vm_4::"))
+
+        val desktopUa = buildUserAgent(vmA, ver, VirtualBrowserEngine.CHROME, desktopMode = true)
+        assertTrue(desktopUa.contains("X11; Linux x86_64"))
+        assertTrue(!desktopUa.contains("Mobile Safari"))
+
+        val desktopHints = buildBrowserClientHints(vmA, ver, VirtualBrowserEngine.CHROME, desktopMode = true)
+        assertEquals("?0", desktopHints["Sec-CH-UA-Mobile"])
+        assertEquals("\"Linux\"", desktopHints["Sec-CH-UA-Platform"])
+
+        val desktopShim = buildFingerprintShimJs(
+            vm = vmA,
+            ver = ver,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = desktopUa,
+            desktopMode = true
+        )
+        assertTrue(desktopShim.contains("1366"))
+        assertTrue(desktopShim.contains("maxTouchPoints', () => 0"))
+    }
+
+    @Test
+    fun `choice submit otp desktop commands and vault export format preserve vm details`() {
+        val choice = MultiSyncCommand.SmartChoiceSync(
+            sourceVmId = 1L,
+            fieldKey = "COUNTRY::select#country",
+            selectorHint = "select#country",
+            selectedValue = "PK",
+            selectedIndex = 2
+        ).withTargetVm(5L) as MultiSyncCommand.SmartChoiceSync
+        assertEquals(5L, choice.targetVmId)
+        assertEquals("PK", choice.selectedValue)
+
+        val submit = MultiSyncCommand.FormSubmitSync(
+            sourceVmId = 1L,
+            selectorHint = "form#signup"
+        ).withTargetVm(6L) as MultiSyncCommand.FormSubmitSync
+        assertEquals(6L, submit.targetVmId)
+
+        val otp = MultiSyncCommand.ExtractOtpSync(
+            sourceVmId = 1L,
+            tabId = "tab_2"
+        ).withTargetVm(8L) as MultiSyncCommand.ExtractOtpSync
+        assertEquals(8L, otp.targetVmId)
+        assertEquals("tab_2", otp.tabId)
+
+        val vms = listOf(
+            VirtualDeviceEntity(
+                id = 1L,
+                name = "VM Alpha",
+                personaFirstName = "Aarav",
+                personaLastName = "Sharma",
+                personaEmail = "aarav@example.com",
+                personaCountry = "India",
+                personaCity = "Mumbai",
+                personaPassword = "Pass@123"
+            )
+        )
+        val runtimes = mapOf(1L to RuntimeOsState(virtualClipboard = "774920"))
+        val export = DroidSpaceViewModel.buildAllVaultExportText(vms, runtimes)
+        assertTrue(export.contains("VM Alpha"))
+        assertTrue(export.contains("aarav@example.com"))
+        assertTrue(export.contains("Asia/Kolkata"))
+        assertTrue(export.contains("Pass@123"))
+        assertTrue(export.contains("774920"))
+    }
+
+    @Test
+    fun `audio stream guard blocks background audio streams and caps front audio contexts`() {
+        val bgGuard = buildAudioStreamGuardJs(allowAudio = false)
+        assertTrue(bgGuard.contains("window.__dsAllowAudio = false;"))
+        assertTrue(bgGuard.contains("makeVirtualAudioContext"))
+        assertTrue(bgGuard.contains("HTMLMediaElement.prototype.play"))
+        assertTrue(bgGuard.contains("window.__dsSyncAudioPolicy(window.__dsAllowAudio)"))
+
+        val frontGuard = buildAudioStreamGuardJs(allowAudio = true)
+        assertTrue(frontGuard.contains("window.__dsAllowAudio = true;"))
+        assertTrue(frontGuard.contains("while (list.length >= 2)"))
     }
 }

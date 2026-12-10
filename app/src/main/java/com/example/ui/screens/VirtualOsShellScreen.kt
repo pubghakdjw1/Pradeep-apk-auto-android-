@@ -125,6 +125,7 @@ import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualAppSpec
 import com.example.model.VirtualBrowserEngine
+import com.example.model.VirtualIdentityCatalog
 import com.example.model.WallpaperOption
 import com.example.ui.virtualapps.MultiWebViewPool
 import com.example.ui.virtualapps.VirtualBrowserApp
@@ -144,6 +145,7 @@ import kotlinx.coroutines.flow.SharedFlow
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToInt
 
 @Composable
@@ -193,6 +195,10 @@ fun VirtualOsShellScreen(
     onSwitchTab: (String) -> Unit = {},
     onCloseTab: (String) -> Unit = {},
     onSelectCountry: (IdentityCountry, Boolean) -> Unit = { _, _ -> },
+    onTriggerGrabOtp: () -> Unit = {},
+    onToggleDesktopMode: () -> Unit = {},
+    onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onFormSubmit: (String) -> Unit = {},
     onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> }
 ) {
     var showPowerDialog by remember { mutableStateOf(false) }
@@ -319,6 +325,10 @@ fun VirtualOsShellScreen(
                                     onSwitchTab = onSwitchTab,
                                     onCloseTab = onCloseTab,
                                     onSelectCountry = onSelectCountry,
+                                    onTriggerGrabOtp = onTriggerGrabOtp,
+                                    onToggleDesktopMode = onToggleDesktopMode,
+                                    onChoiceEvent = onChoiceEvent,
+                                    onFormSubmit = onFormSubmit,
                                     onShufflePersona = onShufflePersona,
                                     onBrowserLoaded = onBrowserLoaded
                                 )
@@ -696,9 +706,14 @@ internal fun VirtualStatusBar(
     accent: Color,
     onOpenQuickSettings: () -> Unit
 ) {
+    val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
+        VirtualIdentityCatalog.resolveGeoTimezone(vm)
+    }
     var timeText by remember { mutableStateOf("") }
-    LaunchedEffect(Unit) {
-        val fmt = SimpleDateFormat("HH:mm", Locale.getDefault())
+    LaunchedEffect(geo.timeZoneId) {
+        val fmt = SimpleDateFormat("HH:mm", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone(geo.timeZoneId)
+        }
         while (true) {
             timeText = fmt.format(Date())
             delay(15_000L)
@@ -715,8 +730,8 @@ internal fun VirtualStatusBar(
         horizontalArrangement = Arrangement.SpaceBetween,
         verticalAlignment = Alignment.CenterVertically
     ) {
-        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-            Text(timeText, style = MaterialTheme.typography.labelMedium, color = Color.White)
+        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+            Text("$timeText · ${geo.country.code}", style = MaterialTheme.typography.labelMedium, color = Color.White)
             if (vm.virtualRootEnabled) {
                 Text("#", style = MaterialTheme.typography.labelSmall, color = accent, fontWeight = FontWeight.Bold)
             }
@@ -796,8 +811,22 @@ internal fun VirtualHomeScreen(
     onOpenCustomizer: () -> Unit
 ) {
     val iconShape = IconShapeOption.fromKey(vm.iconShapeKey)
-    val dateText = remember { SimpleDateFormat("EEE, MMM d", Locale.getDefault()).format(Date()) }
-    val clockText = remember { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()) }
+    val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
+        VirtualIdentityCatalog.resolveGeoTimezone(vm)
+    }
+    var dateText by remember { mutableStateOf("") }
+    var clockText by remember { mutableStateOf("") }
+    LaunchedEffect(geo.timeZoneId) {
+        val tz = TimeZone.getTimeZone(geo.timeZoneId)
+        val df = SimpleDateFormat("EEE, MMM d", Locale.US).apply { timeZone = tz }
+        val tf = SimpleDateFormat("HH:mm", Locale.US).apply { timeZone = tz }
+        while (true) {
+            val now = Date()
+            dateText = df.format(now)
+            clockText = tf.format(now)
+            delay(15_000L)
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -818,9 +847,16 @@ internal fun VirtualHomeScreen(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Column {
+                Column(modifier = Modifier.weight(1f)) {
                     Text(clockText, style = MaterialTheme.typography.displaySmall, color = Color.White)
-                    Text("$dateText · ${vm.deviceModel}", style = MaterialTheme.typography.bodyMedium, color = Color(0xFFCBD5E1))
+                    Text("$dateText · ${vm.deviceModel}", style = MaterialTheme.typography.bodyMedium, color = Color(0xFFCBD5E1), maxLines = 1, overflow = TextOverflow.Ellipsis)
+                    Text(
+                        "${geo.city}, ${geo.country.code} · ${geo.gmtLabel} · ${geo.latitude},${geo.longitude}",
+                        style = MaterialTheme.typography.labelSmall,
+                        color = Color(0xFF38BDF8),
+                        maxLines = 1,
+                        overflow = TextOverflow.Ellipsis
+                    )
                 }
                 Column(horizontalAlignment = Alignment.End) {
                     Text("${vm.storageQuotaGb} GB Disk", style = MaterialTheme.typography.labelLarge, color = accent)
@@ -997,7 +1033,12 @@ internal fun VirtualAppHost(
     onCloseTab: (String) -> Unit = {},
     onSelectCountry: (IdentityCountry, Boolean) -> Unit = { _, _ -> },
     onTriggerSmartFill: () -> Unit = {},
+    onTriggerGrabOtp: () -> Unit = {},
+    onToggleDesktopMode: () -> Unit = {},
+    onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onFormSubmit: (String) -> Unit = {},
     onShufflePersona: () -> Unit = {},
+    onWebViewportMeasured: (Int, Int) -> Unit = { _, _ -> },
     onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> },
     onBrowserError: (String?) -> Unit = {}
 ) {
@@ -1051,14 +1092,19 @@ internal fun VirtualAppHost(
                 syncInputMode = syncInputMode,
                 activeFieldCategory = activeFieldCategory,
                 activeFieldEffectiveUnique = activeFieldEffectiveUnique,
+                desktopMode = runtime.browserDesktopMode,
                 webViewPool = webViewPool,
                 onEmitSync = onEmitSync,
                 onToggleSyncInputMode = onToggleSyncInputMode,
                 onToggleActiveFieldUnique = onToggleActiveFieldUnique,
                 onFieldEvent = onFieldEvent,
+                onChoiceEvent = onChoiceEvent,
+                onFormSubmit = onFormSubmit,
                 onWebCopy = onWebCopy,
                 onTriggerCopyAll = onTriggerCopyAll,
                 onTriggerPasteAll = onTriggerPasteAll,
+                onTriggerGrabOtp = onTriggerGrabOtp,
+                onToggleDesktopMode = onToggleDesktopMode,
                 onSavePassword = onSavePassword,
                 onOpenTab = onOpenTab,
                 onSwitchTab = onSwitchTab,
@@ -1066,6 +1112,7 @@ internal fun VirtualAppHost(
                 onSelectCountry = onSelectCountry,
                 onTriggerSmartFill = onTriggerSmartFill,
                 onShufflePersona = onShufflePersona,
+                onWebViewportMeasured = onWebViewportMeasured,
                 onPageLoaded = onBrowserLoaded,
                 onPageError = onBrowserError
             )
@@ -1100,7 +1147,7 @@ internal fun VirtualAppHost(
         )
         VirtualAppId.CALCULATOR -> VirtualCalculatorApp(accent = accent, isDark = vm.forceDarkMode)
         VirtualAppId.SKETCH -> VirtualSketchApp(accent = accent, isDark = vm.forceDarkMode)
-        VirtualAppId.CLOCK -> VirtualClockApp(accent = accent, isDark = vm.forceDarkMode)
+        VirtualAppId.CLOCK -> VirtualClockApp(vm = vm, accent = accent, isDark = vm.forceDarkMode)
     }
 }
 

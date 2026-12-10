@@ -87,7 +87,7 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onUpdateVm = viewModel::updateVm,
                                     onClearCache = viewModel::clearVmCache,
                                     onBootVm = viewModel::bootVm,
-                                    onBack = viewModel::backToHypervisor,
+                                    onBack = viewModel::backFromCustomizer,
                                     onShufflePersona = { viewModel.shuffleVmPersona(vm.id) },
                                     onSelectCountry = { country ->
                                         viewModel.setVmIdentityCountry(vm.id, country, applyToAllRunning = false)
@@ -146,6 +146,8 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onSwitchTab = { tabId -> viewModel.switchBrowserTab(vm.id, tabId) },
                                     onCloseTab = { tabId -> viewModel.closeBrowserTab(vm.id, tabId) },
                                     onSelectCountry = { country, _ -> viewModel.setVmIdentityCountry(vm.id, country, applyToAllRunning = false) },
+                                    onTriggerGrabOtp = { viewModel.triggerGrabOtpAll(vm.id) },
+                                    onToggleDesktopMode = { viewModel.toggleBrowserDesktopMode(vm.id) },
                                     onBrowserLoaded = { url, tabId, title -> viewModel.reportSingleVmBrowserLoaded(url, tabId, title) }
                                 )
                             }
@@ -159,16 +161,25 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                 onBroadcastUrl = viewModel::multiBroadcastUrl,
                                 onToggleSyncAll = viewModel::toggleSyncAll,
                                 onToggleSyncInputMode = viewModel::toggleSyncInputMode,
+                                onSelectSyncDelay = viewModel::setSyncDelayPreset,
                                 onToggleActiveFieldUnique = viewModel::toggleActiveFieldUniqueOverride,
                                 onReportFieldEvent = viewModel::reportActiveBrowserField,
+                                onReportChoiceEvent = viewModel::reportChoiceEvent,
+                                onReportFormSubmit = viewModel::reportFormSubmit,
                                 onReportWebCopy = viewModel::reportVmWebCopy,
                                 onTriggerCopyAll = viewModel::triggerBrowserCopyAll,
                                 onTriggerPasteAll = viewModel::triggerSmartPasteAll,
+                                onTriggerGrabOtp = viewModel::triggerGrabOtpAll,
+                                onToggleDesktopMode = viewModel::toggleBrowserDesktopMode,
                                 onSavePassword = { id, pass -> viewModel.saveCapturedPassword(id, pass, applyToAllRunning = true) },
                                 onOpenTab = viewModel::openBrowserTab,
                                 onSwitchTab = viewModel::switchBrowserTab,
                                 onCloseTab = viewModel::closeBrowserTab,
                                 onSelectCountry = viewModel::setVmIdentityCountry,
+                                onAssignMixedCountries = viewModel::assignMixedCountries,
+                                onOpenMapsPerCountry = viewModel::openGoogleMapsPerCountry,
+                                onCopyAllVault = viewModel::copyAllVaultCredentials,
+                                onSaveAllVaultToFiles = viewModel::saveAllVaultToFiles,
                                 onTriggerSmartAutoFill = viewModel::triggerSmartAutoFillAll,
                                 onShufflePersona = viewModel::shuffleVmPersona,
                                 onSelectFrontVm = viewModel::setFocusedMultiVm,
