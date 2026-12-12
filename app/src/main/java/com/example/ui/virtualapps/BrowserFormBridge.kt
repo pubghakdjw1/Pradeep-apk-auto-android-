@@ -24,9 +24,36 @@ class DroidSpaceFormJsBridge(
         isChecked: Boolean,
         isCheckboxOrRadio: Boolean
     ) -> Unit = { _, _, _, _, _, _ -> },
-    private val onFormSubmitCallback: (selectorHint: String) -> Unit = {}
+    private val onFormSubmitCallback: (selectorHint: String) -> Unit = {},
+    private val onProxyHttpRequest: (
+        requestId: String,
+        url: String,
+        method: String,
+        headersJson: String,
+        bodyText: String
+    ) -> Unit = { _, _, _, _, _ -> }
 ) {
     private val mainHandler = Handler(Looper.getMainLooper())
+
+    @JavascriptInterface
+    fun proxyHttpAsync(
+        requestId: String?,
+        url: String?,
+        method: String?,
+        headersJson: String?,
+        bodyText: String?
+    ) {
+        val cleanId = requestId?.takeIf { it.isNotBlank() } ?: return
+        val cleanUrl = url?.trim().orEmpty()
+        val cleanMethod = method?.trim()?.uppercase()?.ifBlank { "POST" } ?: "POST"
+        onProxyHttpRequest(
+            cleanId,
+            cleanUrl,
+            cleanMethod,
+            headersJson ?: "{}",
+            bodyText ?: ""
+        )
+    }
 
     @JavascriptInterface
     fun onFormEvent(
@@ -383,18 +410,20 @@ object BrowserFormScripts {
 
             let debounceTimer = null;
             const notify = (el, isInput) => {
-                if (!el || !window.DroidSpaceBridge) return;
-                const tag = (el.tagName || '').toUpperCase();
-                if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
-                const type = (el.type || '').toLowerCase();
-                if (['hidden', 'submit', 'button', 'reset', 'file'].includes(type)) return;
-                window.__dsLastFocusedEl = el;
-                if (tag === 'SELECT' || type === 'checkbox' || type === 'radio') return;
-                const selector = buildSelector(el);
-                const cat = classifyField(el);
-                const key = cat + '::' + selector;
-                const val = (el.value !== undefined && el.value !== null) ? String(el.value) : '';
-                window.DroidSpaceBridge.onFormEvent(key, selector, cat, val, isInput);
+                try {
+                    if (!el || !window.DroidSpaceBridge || !window.DroidSpaceBridge.onFormEvent) return;
+                    const tag = (el.tagName || '').toUpperCase();
+                    if (tag !== 'INPUT' && tag !== 'TEXTAREA' && tag !== 'SELECT') return;
+                    const type = (el.type || '').toLowerCase();
+                    if (['hidden', 'submit', 'button', 'reset', 'file'].includes(type)) return;
+                    window.__dsLastFocusedEl = el;
+                    if (tag === 'SELECT' || type === 'checkbox' || type === 'radio') return;
+                    const selector = buildSelector(el);
+                    const cat = classifyField(el);
+                    const key = cat + '::' + selector;
+                    const val = (el.value !== undefined && el.value !== null) ? String(el.value) : '';
+                    window.DroidSpaceBridge.onFormEvent(key, selector, cat, val, isInput);
+                } catch(e) {}
             };
 
             document.addEventListener('focusin', (e) => {
@@ -409,41 +438,47 @@ object BrowserFormScripts {
             }, true);
 
             document.addEventListener('change', (e) => {
-                if (window.__dsSuppressInputEcho) return;
-                const el = e.target;
-                if (!el || !window.DroidSpaceBridge || !window.DroidSpaceBridge.onChoiceEvent) return;
-                const tag = (el.tagName || '').toUpperCase();
-                const type = (el.type || '').toLowerCase();
-                if (tag === 'SELECT' || type === 'checkbox' || type === 'radio') {
-                    const selector = buildSelector(el);
-                    const cat = classifyField(el);
-                    const key = cat + '::' + selector;
-                    const isBox = (type === 'checkbox' || type === 'radio');
-                    const selIdx = (tag === 'SELECT' && typeof el.selectedIndex === 'number') ? el.selectedIndex : -1;
-                    const val = (el.value !== undefined && el.value !== null) ? String(el.value) : '';
-                    window.DroidSpaceBridge.onChoiceEvent(key, selector, val, selIdx, !!el.checked, isBox);
-                }
+                try {
+                    if (window.__dsSuppressInputEcho) return;
+                    const el = e.target;
+                    if (!el || !window.DroidSpaceBridge || !window.DroidSpaceBridge.onChoiceEvent) return;
+                    const tag = (el.tagName || '').toUpperCase();
+                    const type = (el.type || '').toLowerCase();
+                    if (tag === 'SELECT' || type === 'checkbox' || type === 'radio') {
+                        const selector = buildSelector(el);
+                        const cat = classifyField(el);
+                        const key = cat + '::' + selector;
+                        const isBox = (type === 'checkbox' || type === 'radio');
+                        const selIdx = (tag === 'SELECT' && typeof el.selectedIndex === 'number') ? el.selectedIndex : -1;
+                        const val = (el.value !== undefined && el.value !== null) ? String(el.value) : '';
+                        window.DroidSpaceBridge.onChoiceEvent(key, selector, val, selIdx, !!el.checked, isBox);
+                    }
+                } catch(err) {}
             }, true);
 
             document.addEventListener('keydown', (e) => {
-                if (window.__dsSuppressInputEcho) return;
-                if (e.key === 'Enter' && window.DroidSpaceBridge && window.DroidSpaceBridge.onFormSubmit) {
-                    const el = e.target;
-                    const tag = el && el.tagName ? el.tagName.toUpperCase() : '';
-                    if (tag === 'INPUT') {
-                        const selector = buildSelector(el);
-                        window.DroidSpaceBridge.onFormSubmit(selector);
+                try {
+                    if (window.__dsSuppressInputEcho) return;
+                    if (e.key === 'Enter' && window.DroidSpaceBridge && window.DroidSpaceBridge.onFormSubmit) {
+                        const el = e.target;
+                        const tag = el && el.tagName ? el.tagName.toUpperCase() : '';
+                        if (tag === 'INPUT') {
+                            const selector = buildSelector(el);
+                            window.DroidSpaceBridge.onFormSubmit(selector);
+                        }
                     }
-                }
+                } catch(err) {}
             }, true);
 
             document.addEventListener('submit', (e) => {
-                if (window.__dsSuppressInputEcho) return;
-                if (window.DroidSpaceBridge && window.DroidSpaceBridge.onFormSubmit) {
-                    const form = e.target;
-                    const selector = form ? buildSelector(form) : '';
-                    window.DroidSpaceBridge.onFormSubmit(selector);
-                }
+                try {
+                    if (window.__dsSuppressInputEcho) return;
+                    if (window.DroidSpaceBridge && window.DroidSpaceBridge.onFormSubmit) {
+                        const form = e.target;
+                        const selector = form ? buildSelector(form) : '';
+                        window.DroidSpaceBridge.onFormSubmit(selector);
+                    }
+                } catch(err) {}
             }, true);
         })();
     """.trimIndent()

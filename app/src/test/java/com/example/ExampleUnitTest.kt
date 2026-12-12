@@ -2,11 +2,14 @@ package com.example
 
 import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
+import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.DeviceBrandCatalog
 import com.example.model.FormFieldCategory
+import com.example.model.GmsVersionPreset
 import com.example.model.IdentityCountry
 import com.example.model.MultiSyncCommand
+import com.example.model.PlayStoreVersionPreset
 import com.example.model.ResolutionPreset
 import com.example.model.SmoothnessMode
 import com.example.model.SyncDelayPreset
@@ -16,19 +19,28 @@ import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.ProxyParser
+import com.example.network.VmProxyHealthService
+import com.example.network.VmProxyNetworkPool
+import com.example.network.VmVpnProtocol
 import com.example.ui.virtualapps.buildAudioStreamGuardJs
 import com.example.ui.virtualapps.buildBrowserClientHints
 import com.example.ui.virtualapps.buildFingerprintShimJs
 import com.example.ui.virtualapps.buildUserAgent
+import com.example.ui.virtualapps.extractPlayStoreAppDetails
+import com.example.ui.virtualapps.vmFingerprintSignature
 import com.example.viewmodel.BrowserTabState
 import com.example.viewmodel.DroidSpaceViewModel
 import com.example.viewmodel.MultiSessionState
 import com.example.viewmodel.RuntimeOsState
 import com.example.viewmodel.WorkerStatus
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
 import org.junit.Assert.assertTrue
 import org.junit.Test
+import java.net.Inet4Address
+import java.net.InetAddress
 
 class ExampleUnitTest {
 
@@ -478,7 +490,17 @@ class ExampleUnitTest {
         assertTrue(mobileShim.contains("AudioBuffer"))
         assertTrue(mobileShim.contains("getBattery"))
         assertTrue(mobileShim.contains("iceTransportPolicy = 'relay'"))
+        assertTrue(mobileShim.contains("iceServers = []"))
+        assertTrue(mobileShim.contains("setConfiguration"))
+        assertTrue(mobileShim.contains("drawElements"))
+        assertTrue(mobileShim.contains("0x8895"))
         assertTrue(mobileShim.contains("maxTouchPoints', () => 5"))
+        val guardedHtml = String(
+            VmProxyNetworkPool.injectEarlyWebRtcGuard("<html><head><script>init()</script></head></html>".toByteArray())
+        )
+        assertTrue(guardedHtml.contains("iceServers:[]"))
+        assertTrue(guardedHtml.contains("drawElements"))
+        assertTrue(guardedHtml.contains("0x8895"))
 
         val vmBShim = buildFingerprintShimJs(
             vm = vmB,
@@ -567,5 +589,219 @@ class ExampleUnitTest {
         val frontGuard = buildAudioStreamGuardJs(allowAudio = true)
         assertTrue(frontGuard.contains("window.__dsAllowAudio = true;"))
         assertTrue(frontGuard.contains("while (list.length >= 2)"))
+    }
+
+    @Test
+    fun `proxy parser per vm vpn routing and js bridge handle http socks4 socks5 and orbot configs`() {
+        val raw = """
+            # comment line
+            198.51.100.10:8080
+            socks5://user1:pass1@203.0.113.20:1080
+            192.0.2.30:3128:admin:secret99
+            https://203.0.113.40:443
+            tor://127.0.0.1:9050
+            socks4://198.51.100.77:1080
+        """.trimIndent()
+        val parsed = ProxyParser.parseLines(raw)
+        assertEquals(6, parsed.size)
+        assertEquals(VmVpnProtocol.HTTP, parsed[0].protocol)
+        assertEquals("198.51.100.10", parsed[0].host)
+        assertEquals(8080, parsed[0].port)
+
+        assertEquals(VmVpnProtocol.SOCKS5, parsed[1].protocol)
+        assertEquals("user1", parsed[1].username)
+        assertEquals("pass1", parsed[1].password)
+
+        assertEquals("admin", parsed[2].username)
+        assertEquals("secret99", parsed[2].password)
+        assertEquals(VmVpnProtocol.HTTPS, parsed[3].protocol)
+        assertEquals(VmVpnProtocol.ORBOT_TOR, parsed[4].protocol)
+        assertEquals(VmVpnProtocol.SOCKS4, parsed[5].protocol)
+
+        val vmSocks = VirtualDeviceEntity(
+            id = 9L,
+            name = "Tor Node",
+            vpnEnabled = true,
+            vpnProtocol = VmVpnProtocol.ORBOT_TOR.key,
+            vpnHost = "127.0.0.1",
+            vpnPort = 9050,
+            vpnUsername = "ds_vm_9",
+            vpnPassword = "tor_9",
+            vpnExitIp = "185.220.101.4",
+            vpnExitCountry = "DE",
+            vpnStatusLabel = "Verified"
+        )
+        assertTrue(vmSocks.hasActiveVpnRoute)
+        val client = VmProxyNetworkPool.clientForVm(vmSocks)
+        assertTrue(client != null)
+
+        val vmSocks4 = VirtualDeviceEntity(
+            id = 10L,
+            name = "Socks4 Node",
+            vpnEnabled = true,
+            vpnProtocol = VmVpnProtocol.SOCKS4.key,
+            vpnHost = "198.51.100.77",
+            vpnPort = 1080
+        )
+        val socks4Client = VmProxyNetworkPool.clientForVm(vmSocks4)
+        assertTrue(socks4Client != null)
+
+        val bridgeShim = com.example.ui.virtualapps.buildVpnNetworkBridgeJs(vpnActive = true)
+        assertTrue(bridgeShim.contains("window.__dsVpnActive = true;"))
+        assertTrue(bridgeShim.contains("proxyHttpAsync"))
+        assertTrue(bridgeShim.contains("XMLHttpRequest"))
+        assertTrue(bridgeShim.contains("serviceWorker"))
+
+        assertEquals("SGVsbG8=", VmProxyNetworkPool.encodeBase64("Hello".toByteArray()))
+
+        val preflightHeaders = VmProxyNetworkPool.buildCorsPreflightHeaders(
+            mapOf("Origin" to "https://whatismyipaddress.com", "Access-Control-Request-Headers" to "Content-Type")
+        )
+        assertEquals("https://whatismyipaddress.com", preflightHeaders["Access-Control-Allow-Origin"])
+        assertTrue(preflightHeaders["Access-Control-Allow-Methods"]?.contains("POST") == true)
+
+        val export = DroidSpaceViewModel.buildAllVaultExportText(
+            listOf(vmSocks),
+            mapOf(9L to RuntimeOsState(virtualClipboard = "991122"))
+        )
+        assertTrue(export.contains("185.220.101.4"))
+        assertTrue(export.contains("ORBOT_TOR"))
+
+        assertEquals("GB", VmProxyHealthService.normalizeCountryIso("uk"))
+        assertEquals("US", VmProxyHealthService.normalizeCountryIso("US"))
+        val geoJson = """{"data":[{"ip":"104.22.10.5","port":"8080","protocols":["http"]},{"ip":"45.10.20.30","port":1080,"protocols":["socks5"]},{"ip":"198.51.100.88","port":"1080","protocols":["socks4"]}]}"""
+        val geoParsed = VmProxyHealthService.parseGeonodeJson(geoJson)
+        assertEquals(3, geoParsed.size)
+        assertEquals(VmVpnProtocol.HTTP, geoParsed[0].protocol)
+        assertEquals(VmVpnProtocol.SOCKS5, geoParsed[1].protocol)
+        assertEquals(VmVpnProtocol.SOCKS4, geoParsed[2].protocol)
+    }
+
+    @Test
+    fun `play store gms core 2020 to 2026 presets gsf id and custom app storage behave accurately`() {
+        assertEquals(GmsVersionPreset.GMS_25_08, GmsVersionPreset.recommendedForApi(35))
+        assertEquals(GmsVersionPreset.GMS_21_48, GmsVersionPreset.recommendedForApi(25))
+        assertEquals(GmsVersionPreset.GMS_20_47, GmsVersionPreset.recommendedForApi(23))
+        assertEquals(GmsVersionPreset.GMS_23_48, GmsVersionPreset.fromVersionName("23.48.16"))
+
+        val gsf1 = VirtualIdentityCatalog.generateGsfIdHex()
+        val gsf2 = VirtualIdentityCatalog.generateGsfIdHex()
+        assertEquals(16, gsf1.length)
+        assertEquals(16, gsf2.length)
+        assertTrue(gsf1.all { it in '0'..'9' || it in 'A'..'F' })
+        assertNotEquals(gsf1, gsf2)
+
+        assertTrue(VirtualAppCatalog.popularCloudApps.size >= 10)
+        assertTrue(VirtualAppCatalog.defaultInstalledPackagesCsv.contains(VirtualAppId.PLAY_STORE.packageName))
+        assertTrue(VirtualAppCatalog.defaultInstalledPackagesCsv.contains(VirtualAppId.PLAY_SERVICES.packageName))
+
+        assertEquals("https://web.telegram.org", VirtualAppCatalog.normalizeLaunchUrl("web.telegram.org"))
+        assertEquals("https://play.google.com/store", VirtualAppCatalog.normalizeLaunchUrl(""))
+        assertEquals("https://example.org", VirtualAppCatalog.normalizeLaunchUrl("https://example.org"))
+
+        val customApp = VirtualInstalledAppEntity(
+            vmId = 1L,
+            appName = "Telegram",
+            packageName = "org.telegram.messenger",
+            launchUrl = "https://web.telegram.org/k/",
+            category = "Social",
+            storageMb = 88,
+            ramMb = 140
+        )
+        val device = VirtualDeviceEntity(id = 1L, name = "VM 1", androidVersionApi = 35, storageQuotaGb = 64)
+        val baseAppsMb = device.installedPackages.sumOf { pkg ->
+            VirtualAppId.fromPackage(pkg)?.let { VirtualAppCatalog.specFor(it).storageMb } ?: 0
+        }
+        assertEquals(88, customApp.storageMb)
+        assertTrue(baseAppsMb > 0)
+    }
+
+    @Test
+    fun `intent fallback extraction and hardened browser shim support google verification flows`() {
+        val intentWithFallback = "intent://check#Intent;scheme=https;package=com.google.android.gms;S.browser_fallback_url=https%3A%2F%2Faccounts.google.com%2Flifecycle%2Ffallback%3Fstep%3D2;end"
+        assertEquals(
+            "https://accounts.google.com/lifecycle/fallback?step=2",
+            com.example.ui.virtualapps.extractIntentFallbackUrl(intentWithFallback)
+        )
+
+        val intentNoFallback = "intent://devicecheck#Intent;scheme=gms;package=com.google.android.gms;end"
+        assertEquals(null, com.example.ui.virtualapps.extractIntentFallbackUrl(intentNoFallback))
+
+        val vm = VirtualDeviceEntity(id = 2L, name = "Auth VM")
+        val shim = buildFingerprintShimJs(
+            vm = vm,
+            ver = VirtualAndroidVersion.ANDROID_15,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = buildUserAgent(vm, VirtualAndroidVersion.ANDROID_15, VirtualBrowserEngine.CHROME, desktopMode = false)
+        )
+        assertTrue(shim.contains("Not A(Brand"))
+        assertTrue(shim.contains("ks.startsWith(pref) ? ks : (pref + ks)"))
+        assertTrue(shim.contains("return new OrigDTF('en-US', nextOpts);"))
+        assertTrue(shim.contains("__dsGmsConfig"))
+    }
+
+    @Test
+    fun `gms and play store support 2018 to 2026 presets legacy vms and play details extraction`() {
+        // Every year 2018-2026 covered for both GMS Core and Play Store
+        assertEquals(9, GmsVersionPreset.entries.size)
+        assertEquals(9, PlayStoreVersionPreset.entries.size)
+        assertEquals(GmsVersionPreset.GMS_14_7, GmsVersionPreset.recommendedForApi(22))
+        assertEquals(GmsVersionPreset.GMS_26_06, GmsVersionPreset.recommendedForApi(36))
+        assertEquals("14.7.99", GmsVersionPreset.GMS_14_7.versionName)
+        assertEquals("12.9.12-all", PlayStoreVersionPreset.PS_12_9.versionName)
+        assertEquals("49.4.21-31", PlayStoreVersionPreset.PS_49_4.versionName)
+
+        // Legacy VM missing vending/gms in CSV still receives Play Store & Play Services
+        val legacyVm = VirtualDeviceEntity(
+            name = "Legacy VM",
+            installedPackagesCsv = "com.virtual.files,com.virtual.settings"
+        )
+        assertTrue(legacyVm.installedPackages.contains(VirtualAppId.PLAY_STORE.packageName))
+        assertTrue(legacyVm.installedPackages.contains(VirtualAppId.PLAY_SERVICES.packageName))
+
+        // market:// URI & Play Store app page extraction
+        assertEquals(
+            "https://play.google.com/store/apps/details?id=com.whatsapp",
+            com.example.ui.virtualapps.extractIntentFallbackUrl("market://details?id=com.whatsapp")
+        )
+        val detected = extractPlayStoreAppDetails(
+            "https://play.google.com/store/apps/details?id=org.telegram.messenger&hl=en",
+            "Telegram - Apps on Google Play"
+        )
+        assertEquals("org.telegram.messenger", detected?.packageName)
+        assertEquals("Telegram", detected?.appName)
+    }
+
+    @Test
+    fun `ipv4 first dns ordering and direct internet signature fallback behave accurately`() {
+        val ipv6 = InetAddress.getByAddress(
+            "play.google.com",
+            byteArrayOf(0x20, 0x01, 0x48, 0x60, 0x48, 0x28, 0x07, 0x00, 0, 0, 0, 0, 0, 0, 0, 0)
+        )
+        val ipv4 = InetAddress.getByAddress(
+            "play.google.com",
+            byteArrayOf(142.toByte(), 250.toByte(), 183.toByte(), 46.toByte())
+        )
+        val sorted = VmProxyNetworkPool.sortAddressesIpv4First(listOf(ipv6, ipv4))
+        assertTrue(sorted.first() is Inet4Address)
+        assertEquals("142.250.183.46", sorted.first().hostAddress)
+        assertEquals("X-DroidSpace-Tunnel-Error", VmProxyNetworkPool.TUNNEL_ERROR_HEADER)
+
+        val orbotVm = VirtualDeviceEntity(
+            id = 5L,
+            name = "Galaxy S25 Lab",
+            vpnEnabled = true,
+            vpnProtocol = VmVpnProtocol.ORBOT_TOR.key,
+            vpnHost = "127.0.0.1",
+            vpnPort = 9050
+        )
+        val directVm = orbotVm.copy(vpnEnabled = false, vpnStatusLabel = "Direct")
+        assertTrue(orbotVm.hasActiveVpnRoute)
+        assertFalse(directVm.hasActiveVpnRoute)
+        assertNotEquals(
+            vmFingerprintSignature(orbotVm, VirtualBrowserEngine.CHROME, false),
+            vmFingerprintSignature(directVm, VirtualBrowserEngine.CHROME, false)
+        )
     }
 }

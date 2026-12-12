@@ -580,4 +580,13 @@ object VirtualIdentityCatalog {
             longitude = lng
         )
     }
+
+    fun generateGsfIdHex(): String {
+        val hexChars = "0123456789ABCDEF"
+        return buildString(16) {
+            repeat(16) {
+                append(hexChars[Random.nextInt(hexChars.length)])
+            }
+        }
+    }
 }

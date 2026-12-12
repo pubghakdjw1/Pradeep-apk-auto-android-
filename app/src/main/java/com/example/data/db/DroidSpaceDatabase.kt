@@ -8,8 +8,8 @@ import androidx.room.migration.Migration
 import androidx.sqlite.db.SupportSQLiteDatabase
 
 @Database(
-    entities = [VirtualDeviceEntity::class, VirtualFileEntity::class],
-    version = 4,
+    entities = [VirtualDeviceEntity::class, VirtualFileEntity::class, VirtualInstalledAppEntity::class],
+    version = 6,
     exportSchema = false
 )
 abstract class DroidSpaceDatabase : RoomDatabase() {
@@ -37,6 +37,50 @@ abstract class DroidSpaceDatabase : RoomDatabase() {
             }
         }
 
+        private val MIGRATION_4_5 = object : Migration(4, 5) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnEnabled INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnProtocol TEXT NOT NULL DEFAULT 'HTTP'")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnHost TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnPort INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnUsername TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnPassword TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnExitIp TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnExitCountry TEXT NOT NULL DEFAULT ''")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnLatencyMs INTEGER NOT NULL DEFAULT 0")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN vpnStatusLabel TEXT NOT NULL DEFAULT 'Direct'")
+            }
+        }
+
+        private val MIGRATION_5_6 = object : Migration(5, 6) {
+            override fun migrate(db: SupportSQLiteDatabase) {
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN gmsEnabled INTEGER NOT NULL DEFAULT 1")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN gmsVersionName TEXT NOT NULL DEFAULT '25.08.33'")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN gmsVersionCode INTEGER NOT NULL DEFAULT 250833038")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN playStoreVersion TEXT NOT NULL DEFAULT '45.1.12-31'")
+                db.execSQL("ALTER TABLE virtual_devices ADD COLUMN gsfId TEXT NOT NULL DEFAULT '3A9F82C1D4E07B12'")
+                db.execSQL(
+                    """
+                    CREATE TABLE IF NOT EXISTS `virtual_installed_apps` (
+                        `id` INTEGER PRIMARY KEY AUTOINCREMENT NOT NULL,
+                        `vmId` INTEGER NOT NULL,
+                        `appName` TEXT NOT NULL,
+                        `packageName` TEXT NOT NULL,
+                        `launchUrl` TEXT NOT NULL,
+                        `category` TEXT NOT NULL DEFAULT 'Social',
+                        `versionName` TEXT NOT NULL DEFAULT '1.0.0',
+                        `storageMb` INTEGER NOT NULL DEFAULT 64,
+                        `ramMb` INTEGER NOT NULL DEFAULT 96,
+                        `accentHex` TEXT NOT NULL DEFAULT '#22D3EE',
+                        `installedAt` INTEGER NOT NULL DEFAULT 0,
+                        FOREIGN KEY(`vmId`) REFERENCES `virtual_devices`(`id`) ON UPDATE NO ACTION ON DELETE CASCADE
+                    )
+                    """.trimIndent()
+                )
+                db.execSQL("CREATE INDEX IF NOT EXISTS `index_virtual_installed_apps_vmId` ON `virtual_installed_apps` (`vmId`)")
+            }
+        }
+
         fun getInstance(context: Context): DroidSpaceDatabase {
             return INSTANCE ?: synchronized(this) {
                 val instance = Room.databaseBuilder(
@@ -44,7 +88,7 @@ abstract class DroidSpaceDatabase : RoomDatabase() {
                     DroidSpaceDatabase::class.java,
                     "droidspace_vm.db"
                 )
-                    .addMigrations(MIGRATION_3_4)
+                    .addMigrations(MIGRATION_3_4, MIGRATION_4_5, MIGRATION_5_6)
                     .fallbackToDestructiveMigration(dropAllTables = true)
                     .build()
                 INSTANCE = instance

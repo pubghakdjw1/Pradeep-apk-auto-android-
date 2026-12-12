@@ -23,7 +23,9 @@ import androidx.compose.material.icons.filled.DeveloperMode
 import androidx.compose.material.icons.filled.Devices
 import androidx.compose.material.icons.filled.DisplaySettings
 import androidx.compose.material.icons.filled.Palette
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SdStorage
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilterChip
@@ -49,9 +51,12 @@ import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.DeviceBrandCatalog
+import com.example.model.GmsVersionPreset
 import com.example.model.IconShapeOption
 import com.example.model.NavStyleOption
+import com.example.model.PlayStoreVersionPreset
 import com.example.model.VirtualAndroidVersion
+import com.example.model.VirtualIdentityCatalog
 import com.example.model.WallpaperOption
 import com.example.ui.screens.SegmentedStorageBar
 import java.util.Locale
@@ -230,6 +235,83 @@ fun VirtualSettingsApp(
             }
         }
 
+        // Google Play Services (GMS Core) & Play Store
+        item {
+            SettingsSectionCard(
+                title = "Google & Play Services (GMS)",
+                icon = Icons.Default.Shield,
+                accent = accent,
+                cardBg = cardBg,
+                textColor = textColor
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("Enable Google Play Services", style = MaterialTheme.typography.bodyMedium, color = textColor)
+                        Text(
+                            if (vm.gmsEnabled) "GMS v${vm.gmsVersionName} · Store v${vm.playStoreVersion}" else "MicroG / GMS disabled",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = subColor
+                        )
+                    }
+                    Switch(
+                        checked = vm.gmsEnabled,
+                        onCheckedChange = { onUpdateVm(vm.copy(gmsEnabled = it)) }
+                    )
+                }
+
+                Text("GMS Core Release (2018 – 2026)", style = MaterialTheme.typography.labelMedium, color = subColor)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    GmsVersionPreset.entries.forEach { preset ->
+                        FilterChip(
+                            selected = vm.gmsEnabled && vm.gmsVersionName == preset.versionName,
+                            onClick = {
+                                onUpdateVm(
+                                    vm.copy(
+                                        gmsEnabled = true,
+                                        gmsVersionName = preset.versionName,
+                                        gmsVersionCode = preset.versionCode,
+                                        playStoreVersion = preset.playStoreVersion
+                                    )
+                                )
+                            },
+                            label = { Text("${preset.versionName} (${preset.releaseYear.substringBefore(" ")})", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+
+                Text("Google Play Store Version (2018 – 2026)", style = MaterialTheme.typography.labelMedium, color = subColor)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    PlayStoreVersionPreset.entries.forEach { ps ->
+                        FilterChip(
+                            selected = vm.playStoreVersion == ps.versionName,
+                            onClick = { onUpdateVm(vm.copy(playStoreVersion = ps.versionName)) },
+                            label = { Text("${ps.releaseYear.substringBefore(" ")} · ${ps.versionName}", style = MaterialTheme.typography.labelSmall) }
+                        )
+                    }
+                }
+
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text("GSF Android ID", style = MaterialTheme.typography.labelMedium, color = subColor)
+                        Text(vm.gsfId, style = MaterialTheme.typography.labelLarge, color = accent)
+                    }
+                    OutlinedButton(onClick = { onUpdateVm(vm.copy(gsfId = VirtualIdentityCatalog.generateGsfIdHex())) }) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New ID", style = MaterialTheme.typography.labelSmall)
+                    }
+                }
+            }
+        }
+
         // Display & DPI
         item {
             SettingsSectionCard(
@@ -358,6 +440,9 @@ fun VirtualSettingsApp(
                 AboutRow("Android Version", "${androidVer.label} (API ${androidVer.apiLevel})", textColor, subColor, modifier = Modifier.clickable { easterEggTaps++ })
                 AboutRow("Processor / GPU", "${vm.socChipset} · ${vm.gpuRenderer}", textColor, subColor)
                 AboutRow("RAM / vCPU", "${vm.ramGb} GB RAM · ${vm.cpuCores} Cores", textColor, subColor)
+                AboutRow("GMS Core", if (vm.gmsEnabled) "${vm.gmsVersionName} (${vm.gmsVersionCode})" else "Disabled", textColor, subColor)
+                AboutRow("Play Store", vm.playStoreVersion, textColor, subColor)
+                AboutRow("GSF Android ID", vm.gsfId, textColor, subColor)
                 AboutRow("Build Number", vm.buildNumber, textColor, subColor)
                 if (easterEggTaps >= 3) {
                     Text(

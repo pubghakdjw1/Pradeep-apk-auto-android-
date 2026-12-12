@@ -14,8 +14,10 @@ import com.example.data.VirtualEnvironmentRepository
 import com.example.data.db.DroidSpaceDatabase
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
+import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.CpuProfile
 import com.example.model.FormFieldCategory
+import com.example.model.GmsVersionPreset
 import com.example.model.IdentityCountry
 import com.example.model.MultiSyncCommand
 import com.example.model.SmoothnessMode
@@ -26,9 +28,16 @@ import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualIdentityCatalog
 import com.example.model.VmPresetTemplate
+import com.example.network.ParsedProxyEndpoint
+import com.example.network.ProxyParser
+import com.example.network.VmProxyHealthService
+import com.example.network.VmVpnProtocol
 import kotlinx.coroutines.ExperimentalCoroutinesApi
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.async
+import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.channels.Channel
+import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableSharedFlow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -79,6 +88,7 @@ data class RuntimeOsState(
     val bootProgress: Float = 0f,
     val bootStatusText: String = "",
     val openAppId: VirtualAppId? = null,
+    val openCustomApp: VirtualInstalledAppEntity? = null,
     val floatingAppId: VirtualAppId? = null,
     val recentApps: List<VirtualAppId> = emptyList(),
     val showRecentsOverlay: Boolean = false,
@@ -126,7 +136,9 @@ data class MultiSessionState(
     val activeFieldLastValue: String = "",
     val fieldUniqueOverrides: Map<String, Boolean> = emptyMap(),
     val focusedVmId: Long? = null,
-    val masterVmId: Long? = null
+    val masterVmId: Long? = null,
+    val isVpnOperationBusy: Boolean = false,
+    val vpnOperationStatus: String = ""
 ) {
     fun isFieldUniqueEffective(category: FormFieldCategory?, fieldKey: String?): Boolean {
         if (fieldKey != null && fieldUniqueOverrides.containsKey(fieldKey)) {
@@ -143,10 +155,12 @@ data class DroidSpaceUiState(
     val hostPrefs: HostPreferences = HostPreferences(),
     val activeVm: VirtualDeviceEntity? = null,
     val activeVmFiles: List<VirtualFileEntity> = emptyList(),
+    val activeVmCustomApps: List<VirtualInstalledAppEntity> = emptyList(),
     val storageBreakdown: StorageBreakdown? = null,
     val runtime: RuntimeOsState = RuntimeOsState(),
     val multiSession: MultiSessionState = MultiSessionState(),
     val multiVmFiles: Map<Long, List<VirtualFileEntity>> = emptyMap(),
+    val multiVmCustomApps: Map<Long, List<VirtualInstalledAppEntity>> = emptyMap(),
     val isInitialized: Boolean = false
 )
 
@@ -177,6 +191,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     private var bootJob: Job? = null
     private var telemetryJob: Job? = null
     private var multiTelemetryJob: Job? = null
+    private var vpnAssignJob: Job? = null
     private var customizerReturnRoute: AppScreenRoute? = null
     private val sessionStartTime = System.currentTimeMillis()
     private val tabCounter = AtomicInteger(2)
@@ -215,6 +230,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 appendLine("  Country : ${dev.personaCountry} (${geo.country.code}) | Locale: ${geo.jsLocaleTag}")
                 appendLine("  Timezone: ${geo.timeZoneId} (${geo.gmtLabel})")
                 appendLine("  Maps GPS: ${geo.latitude}, ${geo.longitude} (${geo.city})")
+                if (dev.hasActiveVpnRoute) {
+                    val ipText = dev.vpnExitIp.ifBlank { "${dev.vpnHost}:${dev.vpnPort}" }
+                    appendLine("  VPN IP  : ${dev.vpnProtocol} -> $ipText (${dev.vpnExitCountry.ifBlank { geo.country.code }})")
+                }
                 appendLine("  Name    : ${dev.personaFullName} (@${dev.personaUsername})")
                 appendLine("  Email   : ${dev.personaEmail}")
                 appendLine("  Phone   : ${dev.personaPhone}")
@@ -236,6 +255,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         if (id == null) flowOf(emptyList()) else repository.observeAllFiles(id)
     }
 
+    private val activeVmCustomAppsFlow = selectedVmIdFlow.flatMapLatest { id ->
+        if (id == null) flowOf(emptyList()) else repository.observeCustomApps(id)
+    }
+
     private val multiVmFilesFlow = multiSessionFlow
         .map { it.runningVmIds }
         .distinctUntilChanged()
@@ -249,15 +272,33 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             }
         }
 
-    private val baseStateFlow = combine(
+    private val multiVmCustomAppsFlow = multiSessionFlow
+        .map { it.runningVmIds }
+        .distinctUntilChanged()
+        .flatMapLatest { ids ->
+            if (ids.isEmpty()) {
+                flowOf(emptyMap())
+            } else {
+                combine(ids.map { id -> repository.observeCustomApps(id).map { id to it } }) { pairs ->
+                    pairs.toMap()
+                }
+            }
+        }
+
+    private val vmMetaFlow = combine(
         repository.allDevices,
-        repository.hostPreferences,
+        repository.hostPreferences
+    ) { devices, prefs -> devices to prefs }
+
+    private val baseStateFlow = combine(
+        vmMetaFlow,
         activeVmFlow,
         activeVmFilesFlow,
+        activeVmCustomAppsFlow,
         runtimeState
-    ) { devices, prefs, activeVm, files, runtime ->
+    ) { (devices, prefs), activeVm, files, customApps, runtime ->
         val breakdown = if (activeVm != null) {
-            repository.calculateStorageBreakdown(activeVm, files)
+            repository.calculateStorageBreakdown(activeVm, files, customApps)
         } else null
 
         DroidSpaceUiState(
@@ -266,6 +307,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             hostPrefs = prefs,
             activeVm = activeVm,
             activeVmFiles = files,
+            activeVmCustomApps = customApps,
             storageBreakdown = breakdown,
             runtime = runtime,
             isInitialized = true
@@ -275,11 +317,13 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     val uiState: StateFlow<DroidSpaceUiState> = combine(
         baseStateFlow,
         multiSessionFlow,
-        multiVmFilesFlow
-    ) { base, multiSession, multiFiles ->
+        multiVmFilesFlow,
+        multiVmCustomAppsFlow
+    ) { base, multiSession, multiFiles, multiCustomApps ->
         base.copy(
             multiSession = multiSession,
-            multiVmFiles = multiFiles
+            multiVmFiles = multiFiles,
+            multiVmCustomApps = multiCustomApps
         )
     }.stateIn(
         scope = viewModelScope,
@@ -308,8 +352,12 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         return repository.calculateStorageBreakdown(device, emptyList())
     }
 
-    fun calculateStorageForCardWithFiles(device: VirtualDeviceEntity, files: List<VirtualFileEntity>): StorageBreakdown {
-        return repository.calculateStorageBreakdown(device, files)
+    fun calculateStorageForCardWithFiles(
+        device: VirtualDeviceEntity,
+        files: List<VirtualFileEntity>,
+        customApps: List<VirtualInstalledAppEntity> = emptyList()
+    ): StorageBreakdown {
+        return repository.calculateStorageBreakdown(device, files, customApps)
     }
 
     fun setHostDarkTheme(enabled: Boolean) {
@@ -448,6 +496,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 route = AppScreenRoute.HypervisorHome,
                 bootPhase = BootPhase.OFF,
                 openAppId = null,
+                openCustomApp = null,
                 showRecentsOverlay = false,
                 showAppDrawer = false
             )
@@ -494,6 +543,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 bootProgress = if (skipDelay) 1f else 0.1f,
                 bootStatusText = if (skipDelay) "Ready" else "Booting ${device.manufacturer} ${device.deviceModel} (${VirtualAndroidVersion.fromApi(device.androidVersionApi).label})...",
                 openAppId = null,
+                openCustomApp = null,
                 floatingAppId = null,
                 recentApps = emptyList(),
                 showRecentsOverlay = false,
@@ -626,6 +676,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             val updatedRecents = (listOf(appId) + state.recentApps.filterNot { it == appId }).take(6)
             state.copy(
                 openAppId = appId,
+                openCustomApp = null,
                 floatingAppId = if (state.floatingAppId == appId) null else state.floatingAppId,
                 recentApps = updatedRecents,
                 showAppDrawer = false,
@@ -639,6 +690,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         runtimeState.update {
             it.copy(
                 openAppId = null,
+                openCustomApp = null,
                 showAppDrawer = false,
                 showRecentsOverlay = false,
                 showQuickSettings = false
@@ -659,6 +711,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             }
             state.showAppDrawer -> {
                 runtimeState.update { it.copy(showAppDrawer = false) }
+                true
+            }
+            state.openCustomApp != null -> {
+                runtimeState.update { it.copy(openCustomApp = null) }
                 true
             }
             state.openAppId == VirtualAppId.FILES && state.currentFilesPath != "/" -> {
@@ -699,6 +755,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         runtimeState.update {
             it.copy(
                 openAppId = null,
+                openCustomApp = null,
                 floatingAppId = null,
                 recentApps = emptyList(),
                 showRecentsOverlay = false
@@ -780,6 +837,76 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun launchCustomApp(app: VirtualInstalledAppEntity) {
+        runtimeState.update {
+            it.copy(
+                openAppId = null,
+                openCustomApp = app,
+                floatingAppId = null,
+                showAppDrawer = false,
+                showRecentsOverlay = false,
+                showQuickSettings = false
+            )
+        }
+    }
+
+    fun openUrlInVmBrowser(url: String) {
+        val resolved = VirtualAppCatalog.normalizeLaunchUrl(url)
+        val tabId = "tab_${tabCounter.getAndIncrement()}"
+        val title = resolved.removePrefix("https://").removePrefix("http://").substringBefore('/').take(18).ifBlank { "Web" }
+        runtimeState.update { state ->
+            val updatedRecents = (listOf(VirtualAppId.BROWSER_CHROME) + state.recentApps.filterNot { it == VirtualAppId.BROWSER_CHROME }).take(6)
+            state.copy(
+                openAppId = VirtualAppId.BROWSER_CHROME,
+                openCustomApp = null,
+                recentApps = updatedRecents,
+                browserUrl = resolved,
+                browserTabs = (state.browserTabs + BrowserTabState(tabId = tabId, title = title, url = resolved)).takeLast(6),
+                activeTabId = tabId,
+                showAppDrawer = false,
+                showRecentsOverlay = false,
+                showQuickSettings = false
+            )
+        }
+    }
+
+    fun installCustomAppInVm(
+        appName: String,
+        packageName: String,
+        launchUrl: String,
+        category: String,
+        versionName: String,
+        storageMb: Int,
+        ramMb: Int,
+        accentHex: String
+    ) {
+        val vm = uiState.value.activeVm ?: return
+        viewModelScope.launch {
+            repository.installCustomApp(
+                vmId = vm.id,
+                appName = appName,
+                packageName = packageName,
+                launchUrl = launchUrl,
+                category = category,
+                versionName = versionName,
+                storageMb = storageMb,
+                ramMb = ramMb,
+                accentHex = accentHex
+            )
+            showSnackbar("Installed $appName inside ${vm.name}")
+        }
+    }
+
+    fun uninstallCustomAppInVm(app: VirtualInstalledAppEntity) {
+        viewModelScope.launch {
+            repository.uninstallCustomApp(app.id)
+            runtimeState.update {
+                if (it.openCustomApp?.id == app.id) it.copy(openCustomApp = null) else it
+            }
+            showSnackbar("Uninstalled ${app.appName}")
+        }
+    }
+
     // Virtual Terminal Shell (`vsh`)
     fun executeTerminalCommand(rawCommand: String) {
         val cmd = rawCommand.trim()
@@ -820,6 +947,8 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 outputLines += TerminalLine("  setprop <k> <v>  Customize DPI, model, or root flag")
                 outputLines += TerminalLine("  date             Show virtual country date & timezone")
                 outputLines += TerminalLine("  location         Show virtual country GPS coordinates")
+                outputLines += TerminalLine("  vpn / ip         Inspect per-VM VPN tunnel & exit IP")
+                outputLines += TerminalLine("  gms              Show Google Play Services & Store info")
                 outputLines += TerminalLine("  pm list          List installed virtual packages")
                 outputLines += TerminalLine("  su               Toggle virtual root shell")
                 outputLines += TerminalLine("  clear            Clear terminal screen")
@@ -942,9 +1071,22 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 outputLines += TerminalLine("[persist.sys.country]: [${geo.country.code}]")
                 outputLines += TerminalLine("[persist.sys.locale]: [${geo.jsLocaleTag}]")
                 outputLines += TerminalLine("[persist.sys.city]: [${geo.city}]")
+                outputLines += TerminalLine("[persist.droidspace.vpn_ip]: [${if (vm.hasActiveVpnRoute) vm.vpnExitIp.ifBlank { vm.vpnHost } else "direct"}]")
+                outputLines += TerminalLine("[ro.com.google.gmsversion]: [${vm.gmsVersionName}]")
+                outputLines += TerminalLine("[persist.gms.enabled]: [${vm.gmsEnabled}]")
+                outputLines += TerminalLine("[persist.gms.gsf_id]: [${vm.gsfId}]")
+                outputLines += TerminalLine("[persist.vending.version]: [${vm.playStoreVersion}]")
                 outputLines += TerminalLine("[persist.droidspace.storage_gb]: [${vm.storageQuotaGb}]")
                 outputLines += TerminalLine("[persist.droidspace.ram_gb]: [${vm.ramGb}]")
                 outputLines += TerminalLine("[persist.droidspace.root]: [${vm.virtualRootEnabled}]")
+            }
+            "gms", "play" -> {
+                val preset = GmsVersionPreset.fromVersionName(vm.gmsVersionName)
+                outputLines += TerminalLine("Google Play Services (GMS Core): ${if (vm.gmsEnabled) "ENABLED" else "DISABLED"}", isAccent = true)
+                outputLines += TerminalLine("  Version     : ${vm.gmsVersionName} (${vm.gmsVersionCode}) · ${preset.releaseYear}")
+                outputLines += TerminalLine("  Play Store  : v${vm.playStoreVersion} (com.android.vending)")
+                outputLines += TerminalLine("  GSF ID      : ${vm.gsfId}")
+                outputLines += TerminalLine("  User Apps   : ${uiState.value.activeVmCustomApps.size} installed")
             }
             "date" -> {
                 val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
@@ -958,6 +1100,17 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 outputLines += TerminalLine("Country : ${geo.country.displayName} (${geo.country.code})", isAccent = true)
                 outputLines += TerminalLine("City    : ${geo.city}, TZ ${geo.timeZoneId} (${geo.gmtLabel})")
                 outputLines += TerminalLine("GPS Pin : ${geo.latitude}, ${geo.longitude}")
+            }
+            "vpn", "ip", "ifconfig" -> {
+                if (vm.hasActiveVpnRoute) {
+                    outputLines += TerminalLine("tun_vm${vm.id}: UP RUNNING (${vm.vpnProtocol})", isAccent = true)
+                    outputLines += TerminalLine("  Gateway : ${vm.vpnHost}:${vm.vpnPort}")
+                    outputLines += TerminalLine("  Exit IP : ${vm.vpnExitIp.ifBlank { "Unverified (tap Test IP)" }} (${vm.vpnExitCountry.ifBlank { vm.personaCountry }})")
+                    if (vm.vpnLatencyMs > 0) outputLines += TerminalLine("  Latency : ${vm.vpnLatencyMs} ms")
+                } else {
+                    outputLines += TerminalLine("wlan0: DIRECT HOST ROUTE (${vm.vpnStatusLabel})")
+                    if (vm.vpnExitIp.isNotBlank()) outputLines += TerminalLine("  Last IP : ${vm.vpnExitIp}")
+                }
             }
             "setprop" -> {
                 if (arg1 == null || arg2 == null) {
@@ -985,6 +1138,9 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 vm.installedPackages.forEach { pkg ->
                     outputLines += TerminalLine("package:$pkg")
                 }
+                uiState.value.activeVmCustomApps.forEach { app ->
+                    outputLines += TerminalLine("package:${app.packageName} (${app.appName})", isAccent = true)
+                }
             }
             "uptime" -> {
                 val secs = (System.currentTimeMillis() - sessionStartTime) / 1000L
@@ -993,12 +1149,14 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             "neofetch" -> {
                 val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
                 val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
+                val ipSummary = if (vm.hasActiveVpnRoute) "${vm.vpnProtocol} ${vm.vpnExitIp.ifBlank { vm.vpnHost }}" else "Direct Host"
+                val gmsLabel = if (vm.gmsEnabled) "GMS ${vm.gmsVersionName}" else "GMS Off"
                 outputLines += TerminalLine("   .--.      ${vm.name}@droidspace", isAccent = true)
-                outputLines += TerminalLine("  |o_o |     OS: ${ver.label} (API ${ver.apiLevel})")
+                outputLines += TerminalLine("  |o_o |     OS: ${ver.label} (API ${ver.apiLevel}) · $gmsLabel")
                 outputLines += TerminalLine("  |:_/ |     Device: ${vm.manufacturer} ${vm.deviceModel}")
                 outputLines += TerminalLine(" //   \\ \\    Storage: ${vm.storageQuotaGb} GB Virtual Block")
                 outputLines += TerminalLine("(|     | )   Memory: ${runtime.liveRamUsedMb}MB / ${vm.ramGb * 1024}MB")
-                outputLines += TerminalLine("/'\\_   _/`\\  CPU: ${vm.cpuCores} vCores (${vm.cpuProfileKey})")
+                outputLines += TerminalLine("/'\\_   _/`\\  VPN: $ipSummary")
                 outputLines += TerminalLine("\\___)=(___/  DPI: ${vm.dpiScale} · TZ: ${geo.timeZoneId} (${geo.country.code})")
             }
             else -> {
@@ -1119,6 +1277,11 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             startMultiTelemetryLoop()
+            val needsUniqueVpn = devices.any { !it.hasActiveVpnRoute || it.vpnExitIp.isBlank() } ||
+                devices.map { it.vpnExitIp }.distinct().size < devices.size
+            if (needsUniqueVpn) {
+                autoAssignUniqueVpnIps(syncCountryToVpn = false)
+            }
         }
     }
 
@@ -1717,7 +1880,12 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 )
             }
-            showSnackbar("Mixed ${targets.size} devices across ${minOf(targets.size, countries.size)} countries & timezones")
+            showSnackbar("Mixed ${targets.size} countries + Timezone + GPS — fetching unique VPN IPs...")
+            launchUniqueVpnAssignment(
+                targetIds = targets,
+                preferredCountryOverride = null,
+                syncCountryToVpn = false
+            )
         }
     }
 
@@ -1808,6 +1976,399 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             repository.saveTextFile(targetVmId, "/sdcard/Documents", fileName, exportText)
             showSnackbar("Saved $fileName in /sdcard/Documents (${runningVms.size} VMs)")
+        }
+    }
+
+    // =====================================================================
+    // Per-VM VPN / Proxy IP Routing & Verification
+    // =====================================================================
+
+    fun toggleVmVpnEnabled(vmId: Long) {
+        viewModelScope.launch {
+            val vm = uiState.value.devices.find { it.id == vmId } ?: dao.getDeviceById(vmId) ?: return@launch
+            val nextEnabled = !vm.vpnEnabled
+            if (nextEnabled && (vm.vpnHost.isBlank() || vm.vpnPort !in 1..65535)) {
+                val country = IdentityCountry.fromNameOrCode(vm.personaCountry)
+                launchUniqueVpnAssignment(
+                    targetIds = listOf(vmId),
+                    preferredCountryOverride = country,
+                    syncCountryToVpn = false
+                )
+                return@launch
+            }
+            val nextStatus = if (nextEnabled) {
+                "Tunnel ${vm.vpnProtocol} ${vm.vpnExitIp.ifBlank { vm.vpnHost }}"
+            } else {
+                "Direct"
+            }
+            repository.updateVm(vm.copy(vpnEnabled = nextEnabled, vpnStatusLabel = nextStatus))
+            if (nextEnabled) {
+                testVmVpnIp(vmId)
+            } else {
+                showSnackbar("${vm.name} switched to Direct host IP")
+            }
+        }
+    }
+
+    fun testVmVpnIp(vmId: Long) {
+        viewModelScope.launch {
+            val vm = uiState.value.devices.find { it.id == vmId } ?: dao.getDeviceById(vmId) ?: return@launch
+            multiSessionFlow.update {
+                it.copy(isVpnOperationBusy = true, vpnOperationStatus = "Checking live exit IP for ${vm.name}...")
+            }
+            if (!vm.hasActiveVpnRoute) {
+                val (directIp, cc) = VmProxyHealthService.verifyDirectHostIp()
+                val label = if (directIp.isNotBlank()) "Direct · $directIp" else "Direct (Offline)"
+                repository.updateVm(
+                    vm.copy(
+                        vpnExitIp = directIp,
+                        vpnExitCountry = cc,
+                        vpnStatusLabel = label
+                    )
+                )
+                multiSessionFlow.update { it.copy(isVpnOperationBusy = false, vpnOperationStatus = label) }
+                showSnackbar(if (directIp.isNotBlank()) "${vm.name} Direct IP: $directIp ($cc)" else "Host IP check failed")
+                return@launch
+            }
+
+            val endpoint = ParsedProxyEndpoint(
+                protocol = VmVpnProtocol.fromKey(vm.vpnProtocol),
+                host = vm.vpnHost.trim(),
+                port = vm.vpnPort,
+                username = vm.vpnUsername,
+                password = vm.vpnPassword
+            )
+            val (hostIp, _) = VmProxyHealthService.verifyDirectHostIp()
+            val result = VmProxyHealthService.verifyProxy(endpoint, blockedDirectIp = hostIp)
+            if (result.success) {
+                val statusTxt = "${endpoint.protocol.key} · ${result.exitIp} (${result.countryCode.ifBlank { "OK" }})"
+                repository.updateVm(
+                    vm.copy(
+                        vpnExitIp = result.exitIp,
+                        vpnExitCountry = result.countryCode,
+                        vpnLatencyMs = result.latencyMs,
+                        vpnStatusLabel = statusTxt
+                    )
+                )
+                multiSessionFlow.update { it.copy(isVpnOperationBusy = false, vpnOperationStatus = "Verified: $statusTxt · ${result.latencyMs}ms") }
+                showSnackbar("${vm.name} Exit IP: ${result.exitIp} (${result.latencyMs}ms)")
+            } else {
+                val isOfflineOrbot = endpoint.protocol == VmVpnProtocol.ORBOT_TOR
+                repository.updateVm(
+                    vm.copy(
+                        vpnEnabled = if (isOfflineOrbot) false else vm.vpnEnabled,
+                        vpnExitIp = if (isOfflineOrbot) "" else vm.vpnExitIp,
+                        vpnStatusLabel = if (isOfflineOrbot) {
+                            "Orbot offline (127.0.0.1:${endpoint.port})"
+                        } else {
+                            "Error: ${result.error.take(28)}"
+                        },
+                        vpnLatencyMs = 0
+                    )
+                )
+                val statusMsg = if (isOfflineOrbot) {
+                    "Orbot not running on 127.0.0.1:${endpoint.port} — switched to Direct Internet"
+                } else {
+                    "Failed: ${result.error}"
+                }
+                multiSessionFlow.update { it.copy(isVpnOperationBusy = false, vpnOperationStatus = statusMsg) }
+                showSnackbar(
+                    if (isOfflineOrbot) "${vm.name}: Orbot app offline — Direct Internet active"
+                    else "${vm.name} Proxy unreachable: ${result.error}"
+                )
+            }
+        }
+    }
+
+    private fun matchIdentityCountryByCode(rawCode: String): IdentityCountry? {
+        val norm = VmProxyHealthService.normalizeCountryIso(rawCode)
+        return IdentityCountry.entries.find {
+            it.code.equals(rawCode, ignoreCase = true) ||
+                VmProxyHealthService.normalizeCountryIso(it.code) == norm
+        }
+    }
+
+    fun autoAssignUniqueVpnIps(syncCountryToVpn: Boolean = true) {
+        val runningIds = multiSessionFlow.value.runningVmIds
+        if (runningIds.isEmpty()) return
+        launchUniqueVpnAssignment(
+            targetIds = runningIds,
+            preferredCountryOverride = null,
+            syncCountryToVpn = syncCountryToVpn
+        )
+    }
+
+    private fun launchUniqueVpnAssignment(
+        targetIds: List<Long>,
+        preferredCountryOverride: IdentityCountry?,
+        syncCountryToVpn: Boolean
+    ) {
+        if (targetIds.isEmpty()) return
+        vpnAssignJob?.cancel()
+        vpnAssignJob = viewModelScope.launch {
+            val devices = targetIds.mapNotNull { id ->
+                uiState.value.devices.find { it.id == id } ?: dao.getDeviceById(id)
+            }
+            if (devices.isEmpty()) return@launch
+
+            val preferredIso = preferredCountryOverride?.code
+                ?: devices.firstOrNull()?.personaCountry?.let { IdentityCountry.fromNameOrCode(it).code }
+            val existingOtherIps = uiState.value.devices
+                .filter { it.id !in targetIds && it.hasActiveVpnRoute && it.vpnExitIp.isNotBlank() }
+                .map { it.vpnExitIp }
+                .toSet()
+
+            val countryBanner = preferredCountryOverride?.let { "${it.displayName} (${it.code})" } ?: "unique"
+            multiSessionFlow.update {
+                it.copy(
+                    isVpnOperationBusy = true,
+                    vpnOperationStatus = "Fetching $countryBanner VPN IPs for ${devices.size} device(s)..."
+                )
+            }
+
+            val initialPool = VmProxyHealthService.findWorkingUniqueProxies(
+                neededCount = devices.size,
+                preferredCountryCode = preferredIso,
+                excludedExitIps = existingOtherIps
+            ).toMutableList()
+
+            if (initialPool.size < devices.size && !preferredIso.isNullOrBlank()) {
+                val alreadyFound = existingOtherIps + initialPool.map { it.exitIp }
+                val extraGlobal = VmProxyHealthService.findWorkingUniqueProxies(
+                    neededCount = devices.size - initialPool.size,
+                    preferredCountryCode = null,
+                    excludedExitIps = alreadyFound
+                )
+                initialPool += extraGlobal
+            }
+
+            if (initialPool.isEmpty()) {
+                multiSessionFlow.update {
+                    it.copy(
+                        isVpnOperationBusy = false,
+                        vpnOperationStatus = "0 public proxies responded — devices are still on Direct Host IP. Start Orbot or paste Custom Proxies."
+                    )
+                }
+                showSnackbar("No live public proxy responded — try Orbot/Tor or paste Custom Proxies")
+                return@launch
+            }
+
+            val remaining = initialPool
+            var assignedCount = 0
+            var countryMatchCount = 0
+
+            devices.forEachIndexed { idx, dev ->
+                if (remaining.isEmpty()) return@forEachIndexed
+                val desiredIso = VmProxyHealthService.normalizeCountryIso(
+                    preferredCountryOverride?.code ?: IdentityCountry.fromNameOrCode(dev.personaCountry).code
+                )
+                val pickIdx = remaining.indexOfFirst {
+                    VmProxyHealthService.normalizeCountryIso(it.countryCode).equals(desiredIso, ignoreCase = true)
+                }.let { if (it >= 0) it else 0 }
+                val chosen = remaining.removeAt(pickIdx)
+                assignedCount++
+                if (VmProxyHealthService.normalizeCountryIso(chosen.countryCode).equals(desiredIso, ignoreCase = true)) {
+                    countryMatchCount++
+                }
+
+                var updatedVm = dev.copy(
+                    vpnEnabled = true,
+                    vpnProtocol = chosen.endpoint.protocol.key,
+                    vpnHost = chosen.endpoint.host,
+                    vpnPort = chosen.endpoint.port,
+                    vpnUsername = chosen.endpoint.username,
+                    vpnPassword = chosen.endpoint.password,
+                    vpnExitIp = chosen.exitIp,
+                    vpnExitCountry = chosen.countryCode,
+                    vpnLatencyMs = chosen.latencyMs,
+                    vpnStatusLabel = "${chosen.endpoint.protocol.key} · ${chosen.exitIp}"
+                )
+
+                if (syncCountryToVpn && chosen.countryCode.isNotBlank()) {
+                    val matchedCountry = matchIdentityCountryByCode(chosen.countryCode)
+                    if (matchedCountry != null && !matchedCountry.displayName.equals(dev.personaCountry, ignoreCase = true)) {
+                        val freshPersona = VirtualIdentityCatalog.generateUniquePersona(
+                            seedOffset = idx * 11,
+                            country = matchedCountry
+                        )
+                        updatedVm = updatedVm.copy(
+                            personaFirstName = freshPersona.firstName,
+                            personaLastName = freshPersona.lastName,
+                            personaUsername = freshPersona.username,
+                            personaEmail = freshPersona.email,
+                            personaPhone = freshPersona.phone,
+                            personaAddress = freshPersona.streetAddress,
+                            personaCity = freshPersona.city,
+                            personaState = freshPersona.state,
+                            personaPinCode = freshPersona.pinCode,
+                            personaCountry = freshPersona.country,
+                            personaDob = freshPersona.dob,
+                            personaGender = freshPersona.gender
+                        )
+                    }
+                }
+                repository.updateVm(updatedVm)
+            }
+
+            val unassignedCount = (devices.size - assignedCount).coerceAtLeast(0)
+            val summary = when {
+                unassignedCount > 0 ->
+                    "Assigned $assignedCount/${devices.size} unique IPs ($unassignedCount still Direct — paste Custom Proxies or tap Auto-Fetch again)"
+                preferredCountryOverride != null ->
+                    "${preferredCountryOverride.code}: $assignedCount/${devices.size} unique IPs active ($countryMatchCount ${preferredCountryOverride.code}-matched)"
+                else ->
+                    "Assigned $assignedCount/${devices.size} unique verified VPN IPs"
+            }
+            multiSessionFlow.update {
+                it.copy(
+                    isVpnOperationBusy = false,
+                    vpnOperationStatus = summary
+                )
+            }
+            showSnackbar(summary)
+        }
+    }
+
+    fun enableOrbotMultiCircuitVpn() {
+        val runningIds = multiSessionFlow.value.runningVmIds
+        if (runningIds.isEmpty()) return
+        viewModelScope.launch {
+            multiSessionFlow.update {
+                it.copy(
+                    isVpnOperationBusy = true,
+                    vpnOperationStatus = "Connecting ${runningIds.size} isolated Tor circuits via Orbot (127.0.0.1:9050)..."
+                )
+            }
+            val nonce = System.currentTimeMillis() % 100_000L
+            val results = coroutineScope {
+                runningIds.map { vmId ->
+                    async {
+                        val existing = uiState.value.devices.find { it.id == vmId } ?: dao.getDeviceById(vmId)
+                            ?: return@async false
+                        val userToken = "ds_vm_${vmId}_$nonce"
+                        val passToken = "tor_${vmId}"
+                        val endpoint = ParsedProxyEndpoint(
+                            protocol = VmVpnProtocol.ORBOT_TOR,
+                            host = "127.0.0.1",
+                            port = 9050,
+                            username = userToken,
+                            password = passToken
+                        )
+                        val res = VmProxyHealthService.verifyProxy(endpoint)
+                        repository.updateVm(
+                            existing.copy(
+                                vpnEnabled = res.success,
+                                vpnProtocol = VmVpnProtocol.ORBOT_TOR.key,
+                                vpnHost = "127.0.0.1",
+                                vpnPort = 9050,
+                                vpnUsername = userToken,
+                                vpnPassword = passToken,
+                                vpnExitIp = if (res.success) res.exitIp else existing.vpnExitIp,
+                                vpnExitCountry = if (res.success) res.countryCode else existing.vpnExitCountry,
+                                vpnLatencyMs = res.latencyMs,
+                                vpnStatusLabel = if (res.success) "Tor · ${res.exitIp}" else "Orbot offline (127.0.0.1:9050)"
+                            )
+                        )
+                        res.success
+                    }
+                }.awaitAll()
+            }
+            val okCount = results.count { it }
+            multiSessionFlow.update {
+                it.copy(
+                    isVpnOperationBusy = false,
+                    vpnOperationStatus = if (okCount > 0) "Orbot Tor active on $okCount/${runningIds.size} VMs"
+                    else "Orbot not detected on 127.0.0.1:9050 — start Orbot app or use Auto-Fetch"
+                )
+            }
+            showSnackbar(
+                if (okCount > 0) "Tor isolated exit IPs active on $okCount/${runningIds.size} VMs"
+                else "Orbot not detected on 127.0.0.1:9050"
+            )
+        }
+    }
+
+    fun applyBulkProxiesToRunningVms(rawList: String, syncCountryToVpn: Boolean = false) {
+        val parsed = ProxyParser.parseLines(rawList)
+        if (parsed.isEmpty()) {
+            showSnackbar("No valid proxies found. Use ip:port or socks5://user:pass@ip:port")
+            return
+        }
+        val runningIds = multiSessionFlow.value.runningVmIds
+        if (runningIds.isEmpty()) return
+        vpnAssignJob?.cancel()
+        vpnAssignJob = viewModelScope.launch {
+            multiSessionFlow.update {
+                it.copy(
+                    isVpnOperationBusy = true,
+                    vpnOperationStatus = "Assigning & testing ${parsed.size} proxies across ${runningIds.size} VMs..."
+                )
+            }
+            val (hostIp, _) = VmProxyHealthService.verifyDirectHostIp()
+            val okCount = coroutineScope {
+                runningIds.mapIndexed { idx, vmId ->
+                    async {
+                        val existing = uiState.value.devices.find { it.id == vmId } ?: dao.getDeviceById(vmId)
+                            ?: return@async false
+                        val ep = parsed[idx % parsed.size]
+                        val res = VmProxyHealthService.verifyProxy(ep, blockedDirectIp = hostIp)
+                        var updatedVm = existing.copy(
+                            vpnEnabled = true,
+                            vpnProtocol = ep.protocol.key,
+                            vpnHost = ep.host,
+                            vpnPort = ep.port,
+                            vpnUsername = ep.username,
+                            vpnPassword = ep.password,
+                            vpnExitIp = if (res.success) res.exitIp else "",
+                            vpnExitCountry = if (res.success) res.countryCode else "",
+                            vpnLatencyMs = res.latencyMs,
+                            vpnStatusLabel = if (res.success) "${ep.protocol.key} · ${res.exitIp}" else "Error: ${res.error.take(24)}"
+                        )
+                        if (res.success && syncCountryToVpn && res.countryCode.isNotBlank()) {
+                            val matched = matchIdentityCountryByCode(res.countryCode)
+                            if (matched != null) {
+                                val fresh = VirtualIdentityCatalog.generateUniquePersona(seedOffset = idx * 7, country = matched)
+                                updatedVm = updatedVm.copy(
+                                    personaFirstName = fresh.firstName,
+                                    personaLastName = fresh.lastName,
+                                    personaUsername = fresh.username,
+                                    personaEmail = fresh.email,
+                                    personaPhone = fresh.phone,
+                                    personaAddress = fresh.streetAddress,
+                                    personaCity = fresh.city,
+                                    personaState = fresh.state,
+                                    personaPinCode = fresh.pinCode,
+                                    personaCountry = fresh.country
+                                )
+                            }
+                        }
+                        repository.updateVm(updatedVm)
+                        res.success
+                    }
+                }.awaitAll().count { it }
+            }
+            multiSessionFlow.update {
+                it.copy(
+                    isVpnOperationBusy = false,
+                    vpnOperationStatus = "Verified $okCount/${runningIds.size} custom proxy tunnels"
+                )
+            }
+            showSnackbar("Verified $okCount/${runningIds.size} proxy routes")
+        }
+    }
+
+    fun disableAllMultiVpn() {
+        vpnAssignJob?.cancel()
+        val runningIds = multiSessionFlow.value.runningVmIds
+        viewModelScope.launch {
+            runningIds.forEach { vmId ->
+                val vm = uiState.value.devices.find { it.id == vmId } ?: dao.getDeviceById(vmId) ?: return@forEach
+                repository.updateVm(vm.copy(vpnEnabled = false, vpnStatusLabel = "Direct"))
+            }
+            multiSessionFlow.update {
+                it.copy(isVpnOperationBusy = false, vpnOperationStatus = "All devices using Direct Host IP")
+            }
+            showSnackbar("Disconnected VPN on all ${runningIds.size} devices")
         }
     }
 
@@ -1982,8 +2543,13 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             showSnackbar(
-                if (targetIds.size > 1) "${country.displayName} (${country.defaultTimeZoneId}) profiles, time & GPS applied to ${targetIds.size} devices"
-                else "${country.displayName} (${country.defaultTimeZoneId}) profile, time & GPS applied"
+                if (targetIds.size > 1) "${country.displayName} (${country.defaultTimeZoneId}) profile, GPS & fetching ${country.code} VPN IPs..."
+                else "${country.displayName} (${country.defaultTimeZoneId}) profile, GPS & fetching ${country.code} IP..."
+            )
+            launchUniqueVpnAssignment(
+                targetIds = targetIds,
+                preferredCountryOverride = country,
+                syncCountryToVpn = false
             )
         }
     }
@@ -2373,6 +2939,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
             val updatedRecents = (listOf(appId) + rt.recentApps.filterNot { it == appId }).take(6)
             rt.copy(
                 openAppId = appId,
+                openCustomApp = null,
                 recentApps = updatedRecents,
                 showAppDrawer = false,
                 showRecentsOverlay = false,
@@ -2388,6 +2955,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         updateTargetRuntimes(sourceVmId) { rt ->
             rt.copy(
                 openAppId = null,
+                openCustomApp = null,
                 showAppDrawer = false,
                 showRecentsOverlay = false,
                 showQuickSettings = false,
@@ -2400,13 +2968,18 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     fun multiVirtualBack(sourceVmId: Long): Boolean {
         val ms = multiSessionFlow.value
         val sourceRt = ms.runtimes[sourceVmId] ?: return false
-        val anyOpen = sourceRt.showQuickSettings || sourceRt.showRecentsOverlay || sourceRt.showAppDrawer || sourceRt.openAppId != null
+        val anyOpen = sourceRt.showQuickSettings ||
+            sourceRt.showRecentsOverlay ||
+            sourceRt.showAppDrawer ||
+            sourceRt.openCustomApp != null ||
+            sourceRt.openAppId != null
         if (!anyOpen) return false
         updateTargetRuntimes(sourceVmId) { rt ->
             when {
                 rt.showQuickSettings -> rt.copy(showQuickSettings = false)
                 rt.showRecentsOverlay -> rt.copy(showRecentsOverlay = false)
                 rt.showAppDrawer -> rt.copy(showAppDrawer = false)
+                rt.openCustomApp != null -> rt.copy(openCustomApp = null, workerStatus = WorkerStatus.IDLE, workerActivity = "Home Screen")
                 rt.openAppId == VirtualAppId.FILES && rt.currentFilesPath != "/" -> {
                     val parent = rt.currentFilesPath.substringBeforeLast('/').ifEmpty { "/" }
                     rt.copy(currentFilesPath = parent, workerActivity = "Files: $parent")
@@ -2436,7 +3009,55 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     }
 
     fun multiClearAllRecents(sourceVmId: Long) {
-        updateTargetRuntimes(sourceVmId) { it.copy(openAppId = null, recentApps = emptyList(), showRecentsOverlay = false, workerStatus = WorkerStatus.IDLE, workerActivity = "Cleared Tasks") }
+        updateTargetRuntimes(sourceVmId) {
+            it.copy(
+                openAppId = null,
+                openCustomApp = null,
+                recentApps = emptyList(),
+                showRecentsOverlay = false,
+                workerStatus = WorkerStatus.IDLE,
+                workerActivity = "Cleared Tasks"
+            )
+        }
+    }
+
+    fun multiRebootSingleVm(vmId: Long) {
+        val dev = uiState.value.devices.find { it.id == vmId } ?: return
+        viewModelScope.launch {
+            multiSessionFlow.update { ms ->
+                val cur = ms.runtimes[vmId] ?: return@update ms
+                ms.copy(
+                    runtimes = ms.runtimes + (vmId to cur.copy(
+                        bootPhase = BootPhase.BOOTING,
+                        bootProgress = 0.25f,
+                        bootStatusText = "Rebooting ${dev.manufacturer} ${dev.deviceModel}...",
+                        openAppId = null,
+                        openCustomApp = null,
+                        showAppDrawer = false,
+                        showRecentsOverlay = false,
+                        showQuickSettings = false,
+                        workerStatus = WorkerStatus.WORKING,
+                        workerError = null,
+                        workerActivity = "Rebooting..."
+                    ))
+                )
+            }
+            delay(420L)
+            repository.markVmBooted(dev)
+            multiSessionFlow.update { ms ->
+                val cur = ms.runtimes[vmId] ?: return@update ms
+                ms.copy(
+                    runtimes = ms.runtimes + (vmId to cur.copy(
+                        bootPhase = BootPhase.RUNNING,
+                        bootProgress = 1f,
+                        bootStatusText = "Synced & Ready",
+                        workerStatus = WorkerStatus.WORKING,
+                        workerActivity = "Rebooted · Home Ready"
+                    ))
+                )
+            }
+            showSnackbar("Rebooted ${dev.name}")
+        }
     }
 
     fun multiToggleQuickSettings(sourceVmId: Long, show: Boolean? = null) {
@@ -2551,6 +3172,120 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
+    fun multiLaunchCustomApp(sourceVmId: Long, app: VirtualInstalledAppEntity) {
+        val customByVm = uiState.value.multiVmCustomApps
+        val targets = targetIdsForAction(sourceVmId)
+        multiSessionFlow.update { cur ->
+            val updated = cur.runtimes.mapValues { (id, rt) ->
+                if (id !in targets) return@mapValues rt
+                val matchedApp = if (id == sourceVmId) app else {
+                    customByVm[id].orEmpty().find {
+                        it.packageName == app.packageName || it.launchUrl.equals(app.launchUrl, ignoreCase = true)
+                    } ?: app.copy(vmId = id)
+                }
+                rt.copy(
+                    openAppId = null,
+                    openCustomApp = matchedApp,
+                    showAppDrawer = false,
+                    showRecentsOverlay = false,
+                    showQuickSettings = false,
+                    workerStatus = WorkerStatus.WORKING,
+                    workerError = null,
+                    workerActivity = "Running ${matchedApp.appName}"
+                )
+            }
+            cur.copy(masterVmId = sourceVmId, runtimes = updated)
+        }
+    }
+
+    fun multiOpenUrlInBrowser(sourceVmId: Long, url: String) {
+        if (multiSessionFlow.value.syncAllEnabled) {
+            multiBroadcastUrl(url)
+        } else {
+            val resolved = VirtualAppCatalog.normalizeLaunchUrl(url)
+            val tabId = "tab_${tabCounter.getAndIncrement()}"
+            val title = resolved.removePrefix("https://").removePrefix("http://").substringBefore('/').take(18).ifBlank { "Web" }
+            multiSessionFlow.update { cur ->
+                val rt = cur.runtimes[sourceVmId] ?: return@update cur
+                val updatedRecents = (listOf(VirtualAppId.BROWSER_CHROME) + rt.recentApps.filterNot { it == VirtualAppId.BROWSER_CHROME }).take(6)
+                val nextTabs = (rt.browserTabs + BrowserTabState(tabId = tabId, title = title, url = resolved)).takeLast(6)
+                cur.copy(
+                    runtimes = cur.runtimes + (sourceVmId to rt.copy(
+                        openAppId = VirtualAppId.BROWSER_CHROME,
+                        openCustomApp = null,
+                        recentApps = updatedRecents,
+                        browserUrl = resolved,
+                        browserTabs = nextTabs,
+                        activeTabId = tabId,
+                        showAppDrawer = false,
+                        showRecentsOverlay = false,
+                        showQuickSettings = false,
+                        workerStatus = WorkerStatus.WORKING,
+                        workerError = null,
+                        workerActivity = "Opening $title"
+                    ))
+                )
+            }
+        }
+    }
+
+    fun multiInstallCustomApp(
+        sourceVmId: Long,
+        appName: String,
+        packageName: String,
+        launchUrl: String,
+        category: String,
+        versionName: String,
+        storageMb: Int,
+        ramMb: Int,
+        accentHex: String
+    ) {
+        val targets = targetIdsForAction(sourceVmId)
+        viewModelScope.launch {
+            targets.forEach { id ->
+                repository.installCustomApp(
+                    vmId = id,
+                    appName = appName,
+                    packageName = packageName,
+                    launchUrl = launchUrl,
+                    category = category,
+                    versionName = versionName,
+                    storageMb = storageMb,
+                    ramMb = ramMb,
+                    accentHex = accentHex
+                )
+            }
+            updateTargetRuntimes(sourceVmId) {
+                it.copy(workerStatus = WorkerStatus.WORKING, workerActivity = "Installed $appName")
+            }
+            showSnackbar("Installed $appName on ${targets.size} device(s)")
+        }
+    }
+
+    fun multiUninstallCustomApp(sourceVmId: Long, app: VirtualInstalledAppEntity) {
+        val targets = targetIdsForAction(sourceVmId)
+        val customByVm = uiState.value.multiVmCustomApps
+        viewModelScope.launch {
+            targets.forEach { id ->
+                val match = if (id == sourceVmId) app else {
+                    customByVm[id].orEmpty().find {
+                        it.packageName == app.packageName || it.launchUrl.equals(app.launchUrl, ignoreCase = true)
+                    }
+                }
+                if (match != null) {
+                    repository.uninstallCustomApp(match.id)
+                }
+            }
+            updateTargetRuntimes(sourceVmId) { rt ->
+                rt.copy(
+                    openCustomApp = if (rt.openCustomApp?.packageName == app.packageName) null else rt.openCustomApp,
+                    workerActivity = "Uninstalled ${app.appName}"
+                )
+            }
+            showSnackbar("Uninstalled ${app.appName}")
+        }
+    }
+
     fun multiUpdateVm(sourceVmId: Long, updatedFromUi: VirtualDeviceEntity) {
         val ms = multiSessionFlow.value
         if (!ms.syncAllEnabled) {
@@ -2572,7 +3307,11 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                             wallpaperKey = if (updatedFromUi.wallpaperKey != origSource.wallpaperKey) updatedFromUi.wallpaperKey else other.wallpaperKey,
                             accentColorKey = if (updatedFromUi.accentColorKey != origSource.accentColorKey) updatedFromUi.accentColorKey else other.accentColorKey,
                             navStyleKey = if (updatedFromUi.navStyleKey != origSource.navStyleKey) updatedFromUi.navStyleKey else other.navStyleKey,
-                            iconShapeKey = if (updatedFromUi.iconShapeKey != origSource.iconShapeKey) updatedFromUi.iconShapeKey else other.iconShapeKey
+                            iconShapeKey = if (updatedFromUi.iconShapeKey != origSource.iconShapeKey) updatedFromUi.iconShapeKey else other.iconShapeKey,
+                            gmsEnabled = if (updatedFromUi.gmsEnabled != origSource.gmsEnabled) updatedFromUi.gmsEnabled else other.gmsEnabled,
+                            gmsVersionName = if (updatedFromUi.gmsVersionName != origSource.gmsVersionName) updatedFromUi.gmsVersionName else other.gmsVersionName,
+                            gmsVersionCode = if (updatedFromUi.gmsVersionCode != origSource.gmsVersionCode) updatedFromUi.gmsVersionCode else other.gmsVersionCode,
+                            playStoreVersion = if (updatedFromUi.playStoreVersion != origSource.playStoreVersion) updatedFromUi.playStoreVersion else other.playStoreVersion
                         )
                     )
                 }
@@ -2593,6 +3332,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     private fun executeTerminalOnMultiVm(vmId: Long, cmd: String) {
         val vm = uiState.value.devices.find { it.id == vmId } ?: return
         val files = uiState.value.multiVmFiles[vmId].orEmpty()
+        val customApps = uiState.value.multiVmCustomApps[vmId].orEmpty()
         val rt = multiSessionFlow.value.runtimes[vmId] ?: return
         val promptPrefix = if (rt.isSuperuserShell) "${vm.deviceModel.lowercase().replace(" ", "")}:/#" else "${vm.deviceModel.lowercase().replace(" ", "")}:/$"
 
@@ -2608,13 +3348,18 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         val parts = cmd.split(Regex("\\s+"))
         val verb = parts.firstOrNull()?.lowercase() ?: ""
         val arg1 = parts.getOrNull(1)
+        val arg2 = parts.getOrNull(2)
         var nextWorkingDir = rt.terminalWorkingDir
         var nextSu = rt.isSuperuserShell
         var cmdError: String? = null
 
         when (verb) {
             "help" -> {
-                outputLines += TerminalLine("vsh Sync Commands: neofetch, df, free, ls, cd, pwd, mkdir, touch, getprop, date, location, pm, su, clear", isAccent = true)
+                outputLines += TerminalLine("vsh Sync Commands: neofetch, uname, uptime, df, free, ls, cd, pwd, mkdir, touch, cat, getprop, setprop, gms, date, location, vpn, pm, su, clear", isAccent = true)
+            }
+            "uname" -> {
+                val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
+                outputLines += TerminalLine("Linux droidspace-vm 6.6.30-android${ver.apiLevel}-gki #1 SMP PREEMPT ${vm.cpuCores}x ${hostInfo.primaryAbi}")
             }
             "pwd" -> outputLines += TerminalLine(rt.terminalWorkingDir)
             "whoami", "id" -> outputLines += TerminalLine(if (rt.isSuperuserShell) "uid=0(root)" else "uid=10148(u0_a148)")
@@ -2661,14 +3406,66 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 cmdError = "touch: missing filename"
                 outputLines += TerminalLine(cmdError, isError = true)
             }
+            "cat" -> {
+                if (arg1.isNullOrBlank()) {
+                    cmdError = "usage: cat <filename>"
+                    outputLines += TerminalLine(cmdError, isError = true)
+                } else {
+                    val match = files.find { it.parentPath == rt.terminalWorkingDir && it.name == arg1 && !it.isDirectory }
+                    if (match == null) {
+                        cmdError = "cat: $arg1: No such file"
+                        outputLines += TerminalLine(cmdError, isError = true)
+                    } else {
+                        match.content.lines().forEach { line -> outputLines += TerminalLine(line) }
+                    }
+                }
+            }
             "getprop" -> {
                 val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
                 outputLines += TerminalLine("[ro.product.brand]: [${vm.manufacturer}]")
                 outputLines += TerminalLine("[ro.product.model]: [${vm.deviceModelCode}]")
                 outputLines += TerminalLine("[ro.build.version.sdk]: [${vm.androidVersionApi}]")
+                outputLines += TerminalLine("[ro.sf.lcd_density]: [${vm.dpiScale}]")
                 outputLines += TerminalLine("[persist.sys.timezone]: [${geo.timeZoneId}]")
                 outputLines += TerminalLine("[persist.sys.country]: [${geo.country.code}]")
                 outputLines += TerminalLine("[persist.sys.locale]: [${geo.jsLocaleTag}]")
+                outputLines += TerminalLine("[persist.droidspace.vpn_ip]: [${if (vm.hasActiveVpnRoute) vm.vpnExitIp.ifBlank { vm.vpnHost } else "direct"}]")
+                outputLines += TerminalLine("[ro.com.google.gmsversion]: [${vm.gmsVersionName}]")
+                outputLines += TerminalLine("[persist.gms.enabled]: [${vm.gmsEnabled}]")
+                outputLines += TerminalLine("[persist.gms.gsf_id]: [${vm.gsfId}]")
+                outputLines += TerminalLine("[persist.vending.version]: [${vm.playStoreVersion}]")
+            }
+            "setprop" -> {
+                if (arg1 == null || arg2 == null) {
+                    cmdError = "usage: setprop <ro.sf.lcd_density|ro.product.model> <value>"
+                    outputLines += TerminalLine(cmdError, isError = true)
+                } else {
+                    when (arg1) {
+                        "ro.sf.lcd_density" -> {
+                            val dpi = arg2.toIntOrNull()?.coerceIn(240, 560)
+                            if (dpi != null) {
+                                updateVm(vm.copy(dpiScale = dpi))
+                                outputLines += TerminalLine("Updated virtual DPI to $dpi", isAccent = true)
+                            } else {
+                                cmdError = "Invalid DPI value (240..560)"
+                                outputLines += TerminalLine(cmdError, isError = true)
+                            }
+                        }
+                        "ro.product.model" -> {
+                            updateVm(vm.copy(deviceModel = parts.drop(2).joinToString(" ")))
+                            outputLines += TerminalLine("Updated virtual device model", isAccent = true)
+                        }
+                        else -> {
+                            cmdError = "Property '$arg1' is read-only or unknown"
+                            outputLines += TerminalLine(cmdError, isError = true)
+                        }
+                    }
+                }
+            }
+            "gms", "play" -> {
+                val preset = GmsVersionPreset.fromVersionName(vm.gmsVersionName)
+                outputLines += TerminalLine("GMS ${if (vm.gmsEnabled) "ON" else "OFF"} · v${vm.gmsVersionName} (${preset.releaseYear}) · Store ${vm.playStoreVersion}", isAccent = true)
+                outputLines += TerminalLine("GSF ID: ${vm.gsfId} · User Apps: ${customApps.size}")
             }
             "date" -> {
                 val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
@@ -2681,15 +3478,31 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
                 outputLines += TerminalLine("${geo.country.code} · ${geo.city} (${geo.latitude}, ${geo.longitude})", isAccent = true)
             }
+            "vpn", "ip", "ifconfig" -> {
+                if (vm.hasActiveVpnRoute) {
+                    outputLines += TerminalLine("tun_vm${vm.id}: ${vm.vpnProtocol} ${vm.vpnHost}:${vm.vpnPort} -> ${vm.vpnExitIp.ifBlank { "unverified" }}", isAccent = true)
+                } else {
+                    outputLines += TerminalLine("wlan0: Direct Host IP (${vm.vpnStatusLabel})")
+                }
+            }
+            "uptime" -> {
+                val secs = (System.currentTimeMillis() - sessionStartTime) / 1000L
+                outputLines += TerminalLine("up ${secs / 60}m ${secs % 60}s, load avg: 0.${rt.liveCpuLoadPercent}, 0.14, 0.08")
+            }
             "neofetch" -> {
                 val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
                 val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
+                val vpnTxt = if (vm.hasActiveVpnRoute) "${vm.vpnProtocol} ${vm.vpnExitIp.ifBlank { vm.vpnHost }}" else "Direct"
+                val gmsLabel = if (vm.gmsEnabled) "GMS ${vm.gmsVersionName}" else "GMS Off"
                 outputLines += TerminalLine("${vm.name} · ${vm.manufacturer} ${vm.deviceModel}", isAccent = true)
-                outputLines += TerminalLine("OS: ${ver.label} (${vm.osSkinName}) · ${vm.ramGb}G/${vm.storageQuotaGb}G · ${geo.country.code} ${geo.timeZoneId}")
+                outputLines += TerminalLine("OS: ${ver.label} (${vm.osSkinName}) · $gmsLabel · ${geo.country.code} ${geo.timeZoneId} · VPN: $vpnTxt")
             }
             "df" -> outputLines += TerminalLine("/data ${vm.storageQuotaGb}G Virtual Block")
             "free" -> outputLines += TerminalLine("Mem: ${vm.ramGb * 1024}MB · Used ${rt.liveRamUsedMb}MB")
-            "pm" -> vm.installedPackages.forEach { outputLines += TerminalLine("package:$it") }
+            "pm" -> {
+                vm.installedPackages.forEach { outputLines += TerminalLine("package:$it") }
+                customApps.forEach { outputLines += TerminalLine("package:${it.packageName} (${it.appName})", isAccent = true) }
+            }
             else -> {
                 cmdError = "vsh: '$verb' unknown command"
                 outputLines += TerminalLine("$cmdError (try 'help')", isError = true)

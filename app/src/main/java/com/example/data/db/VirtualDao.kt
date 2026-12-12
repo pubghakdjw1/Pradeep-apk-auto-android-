@@ -56,4 +56,19 @@ interface VirtualDao {
 
     @Query("DELETE FROM virtual_files WHERE vmId = :vmId AND parentPath LIKE :pathPrefix || '%'")
     suspend fun deleteFilesUnderPath(vmId: Long, pathPrefix: String)
+
+    @Query("SELECT * FROM virtual_installed_apps WHERE vmId = :vmId ORDER BY installedAt DESC, id DESC")
+    fun observeCustomAppsForVm(vmId: Long): Flow<List<VirtualInstalledAppEntity>>
+
+    @Query("SELECT * FROM virtual_installed_apps WHERE vmId = :vmId ORDER BY installedAt DESC, id DESC")
+    suspend fun getCustomAppsForVm(vmId: Long): List<VirtualInstalledAppEntity>
+
+    @Insert(onConflict = OnConflictStrategy.REPLACE)
+    suspend fun insertCustomApp(app: VirtualInstalledAppEntity): Long
+
+    @Query("DELETE FROM virtual_installed_apps WHERE id = :appId")
+    suspend fun deleteCustomAppById(appId: Long)
+
+    @Query("DELETE FROM virtual_installed_apps WHERE vmId = :vmId")
+    suspend fun deleteCustomAppsForVm(vmId: Long)
 }

@@ -2,12 +2,17 @@ package com.example.ui.virtualapps
 
 import android.annotation.SuppressLint
 import android.content.Context
+import android.content.Intent
 import android.graphics.Bitmap
+import android.os.Build
+import android.os.Message
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
 import android.view.ViewGroup
+import android.webkit.CookieManager
 import android.webkit.GeolocationPermissions
+import android.webkit.RenderProcessGoneDetail
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceError
 import android.webkit.WebResourceRequest
@@ -15,6 +20,9 @@ import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
+import java.net.URLDecoder
+import java.util.Collections
+import java.util.WeakHashMap
 import com.example.data.db.VirtualDeviceEntity
 import com.example.model.FormFieldCategory
 import com.example.model.MultiSyncCommand
@@ -22,6 +30,10 @@ import com.example.model.ResolutionPreset
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.VmProxyNetworkPool
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONTokener
 import kotlin.math.abs
@@ -48,6 +60,8 @@ class WebViewSlotCallbacks {
     var onWebCopy: (String) -> Unit = {}
     var onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> }
     var onFormSubmit: (String) -> Unit = {}
+    var onRenderProcessCrashed: () -> Unit = {}
+    var onTunnelError: (String?) -> Unit = {}
 }
 
 class MultiWebViewPool {
@@ -62,6 +76,7 @@ class MultiWebViewPool {
 
     private val slots = mutableMapOf<SlotKey, Slot>()
     private val lastPowerStates = mutableMapOf<SlotKey, Triple<String, Boolean, Boolean>>()
+    private val destroyedViews = Collections.newSetFromMap(WeakHashMap<WebView, Boolean>())
 
     @SuppressLint("SetJavaScriptEnabled", "ClickableViewAccessibility")
     fun acquire(
@@ -81,13 +96,24 @@ class MultiWebViewPool {
         onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit,
         onWebCopy: (String) -> Unit,
         onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
-        onFormSubmit: (String) -> Unit = {}
+        onFormSubmit: (String) -> Unit = {},
+        onRenderProcessCrashed: () -> Unit = {},
+        onTunnelError: (String?) -> Unit = {}
     ): WebView {
         val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
         val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
         val customUa = if (!vm.browserSpoofEnabled && !desktopMode) null else buildUserAgent(vm, androidVer, engine, desktopMode)
-        val spoofScript = if (!vm.browserSpoofEnabled || customUa == null) "" else {
-            buildFingerprintShimJs(vm, androidVer, resolution, engine, customUa, desktopMode)
+        val spoofScript = if (vm.browserSpoofEnabled) {
+            buildFingerprintShimJs(
+                vm = vm,
+                ver = androidVer,
+                res = resolution,
+                engine = engine,
+                ua = customUa ?: buildUserAgent(vm, androidVer, engine, desktopMode),
+                desktopMode = desktopMode
+            )
+        } else {
+            buildVpnNetworkBridgeJs(vm.hasActiveVpnRoute)
         }
         val headers = if (!vm.browserSpoofEnabled && !desktopMode) emptyMap() else {
             buildBrowserClientHints(vm, androidVer, engine, desktopMode)
@@ -95,7 +121,7 @@ class MultiWebViewPool {
         val signature = vmFingerprintSignature(vm, engine, desktopMode)
 
         val key = SlotKey(vm.id, tabId)
-        val existing = slots[key]
+        val existing = slots[key]?.takeIf { !destroyedViews.contains(it.webView) }
         if (existing != null && existing.engine == engine) {
             existing.callbacks.apply {
                 this.vm = vm
@@ -116,10 +142,20 @@ class MultiWebViewPool {
                 this.onWebCopy = onWebCopy
                 this.onChoiceEvent = onChoiceEvent
                 this.onFormSubmit = onFormSubmit
+                this.onRenderProcessCrashed = onRenderProcessCrashed
+                this.onTunnelError = onTunnelError
             }
             val wv = existing.webView
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.visibility = if (allowAudio || isSyncSource) View.VISIBLE else View.INVISIBLE
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    wv.setRendererPriorityPolicy(
+                        if (allowAudio || isSyncSource) WebView.RENDERER_PRIORITY_IMPORTANT else WebView.RENDERER_PRIORITY_BOUND,
+                        !(allowAudio || isSyncSource)
+                    )
+                }
+            }
             if (allowAudio) {
                 wv.onResume()
             }
@@ -130,6 +166,7 @@ class MultiWebViewPool {
                 wv.settings.userAgentString = customUa
                 wv.settings.useWideViewPort = desktopMode
                 wv.settings.loadWithOverviewMode = desktopMode
+                wv.clearCache(true)
                 if (spoofScript.isNotEmpty()) {
                     wv.evaluateJavascript(spoofScript, null)
                 }
@@ -141,8 +178,8 @@ class MultiWebViewPool {
             return wv
         }
 
-        // Destroy old slot if engine changed
-        existing?.webView?.let { old ->
+        // Destroy old slot if engine changed or marked stale
+        slots.remove(key)?.webView?.let { old ->
             destroyWebViewSafely(old)
         }
         lastPowerStates.remove(key)
@@ -166,15 +203,38 @@ class MultiWebViewPool {
             this.onWebCopy = onWebCopy
             this.onChoiceEvent = onChoiceEvent
             this.onFormSubmit = onFormSubmit
+            this.onRenderProcessCrashed = onRenderProcessCrashed
+            this.onTunnelError = onTunnelError
         }
 
-        val wv = createConfiguredWebView(context, cb, initialUrl)
+        val wv = createConfiguredWebView(context, cb, initialUrl) { crashedView ->
+            evictCrashedView(key, crashedView)
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching {
+                wv.setRendererPriorityPolicy(
+                    if (allowAudio || isSyncSource) WebView.RENDERER_PRIORITY_IMPORTANT else WebView.RENDERER_PRIORITY_BOUND,
+                    !(allowAudio || isSyncSource)
+                )
+            }
+        }
         slots[key] = Slot(wv, engine, cb, signature)
         lastPowerStates[key] = Triple(tabId, false, allowAudio)
         return wv
     }
 
     fun getWebView(vmId: Long, tabId: String = "tab_1"): WebView? = slots[SlotKey(vmId, tabId)]?.webView
+
+    fun syncAllTabsForVm(
+        vm: VirtualDeviceEntity,
+        engine: VirtualBrowserEngine,
+        desktopMode: Boolean = false
+    ) {
+        val matchingTabs = slots.keys.filter { it.vmId == vm.id }.map { it.tabId }
+        matchingTabs.forEach { tId ->
+            syncVmIdentityIfChanged(vm, tId, engine, desktopMode)
+        }
+    }
 
     fun syncVmIdentityIfChanged(
         vm: VirtualDeviceEntity,
@@ -189,8 +249,17 @@ class MultiWebViewPool {
         val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
         val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
         val customUa = if (!vm.browserSpoofEnabled && !desktopMode) null else buildUserAgent(vm, androidVer, engine, desktopMode)
-        val spoofScript = if (!vm.browserSpoofEnabled || customUa == null) "" else {
-            buildFingerprintShimJs(vm, androidVer, resolution, engine, customUa, desktopMode)
+        val spoofScript = if (vm.browserSpoofEnabled) {
+            buildFingerprintShimJs(
+                vm = vm,
+                ver = androidVer,
+                res = resolution,
+                engine = engine,
+                ua = customUa ?: buildUserAgent(vm, androidVer, engine, desktopMode),
+                desktopMode = desktopMode
+            )
+        } else {
+            buildVpnNetworkBridgeJs(vm.hasActiveVpnRoute)
         }
         val headers = if (!vm.browserSpoofEnabled && !desktopMode) emptyMap() else {
             buildBrowserClientHints(vm, androidVer, engine, desktopMode)
@@ -208,6 +277,7 @@ class MultiWebViewPool {
         wv.settings.userAgentString = customUa
         wv.settings.useWideViewPort = desktopMode
         wv.settings.loadWithOverviewMode = desktopMode
+        wv.clearCache(true)
         if (spoofScript.isNotEmpty()) {
             wv.evaluateJavascript(spoofScript, null)
         }
@@ -230,10 +300,20 @@ class MultiWebViewPool {
             lastPowerStates[key] = nextPowerState
 
             val wv = slot.webView
+            if (destroyedViews.contains(wv)) return@forEach
             val isActiveTab = key.tabId == activeTabId
             val shouldPause = isPaused || !isActiveTab
             val allowAudio = isFrontVm && !isPaused && isActiveTab
             slot.callbacks.allowAudio = allowAudio
+
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                runCatching {
+                    wv.setRendererPriorityPolicy(
+                        if (isFrontVm && !shouldPause) WebView.RENDERER_PRIORITY_IMPORTANT else WebView.RENDERER_PRIORITY_BOUND,
+                        !(isFrontVm && !shouldPause)
+                    )
+                }
+            }
 
             wv.evaluateJavascript(
                 "window.__dsSyncAudioPolicy ? window.__dsSyncAudioPolicy($allowAudio) : document.querySelectorAll('video,audio').forEach(function(m){try{if(!${allowAudio}){m.muted=true;m.volume=0;m.pause();}}catch(e){}});",
@@ -247,8 +327,11 @@ class MultiWebViewPool {
                 wv.onPause()
                 wv.postDelayed({
                     val cur = lastPowerStates[key]
-                    if (cur != null && !cur.second && cur.first == key.tabId && !cur.third) {
-                        wv.onResume()
+                    if (!destroyedViews.contains(wv) &&
+                        slots[key]?.webView === wv &&
+                        cur != null && !cur.second && cur.first == key.tabId && !cur.third
+                    ) {
+                        runCatching { wv.onResume() }
                     }
                 }, 180L)
             } else {
@@ -285,12 +368,28 @@ class MultiWebViewPool {
         lastPowerStates.clear()
     }
 
+    private fun evictCrashedView(key: SlotKey, crashedView: WebView?) {
+        if (crashedView != null && slots[key]?.webView === crashedView) {
+            slots.remove(key)
+            lastPowerStates.remove(key)
+        } else {
+            val matchingKeys = slots.entries.filter { it.value.webView === crashedView }.map { it.key }
+            matchingKeys.forEach { k ->
+                slots.remove(k)
+                lastPowerStates.remove(k)
+            }
+        }
+        if (crashedView != null) {
+            destroyWebViewSafely(crashedView)
+        }
+    }
+
     private fun destroyWebViewSafely(wv: WebView) {
+        if (!destroyedViews.add(wv)) return
         runCatching {
-            wv.evaluateJavascript("window.__dsSyncAudioPolicy && window.__dsSyncAudioPolicy(false);", null)
-            wv.onPause()
             (wv.parent as? ViewGroup)?.removeView(wv)
             wv.stopLoading()
+            wv.onPause()
             wv.destroy()
         }
     }
@@ -300,7 +399,8 @@ class MultiWebViewPool {
 fun createConfiguredWebView(
     context: Context,
     cb: WebViewSlotCallbacks,
-    initialUrl: String
+    initialUrl: String,
+    onEvictCrashedView: (WebView?) -> Unit = {}
 ): WebView {
     val touchSlop = ViewConfiguration.get(context).scaledTouchSlop
     var downX = 0f
@@ -309,9 +409,19 @@ fun createConfiguredWebView(
     var lastScrollEmitMs = 0L
 
     return WebView(context).apply {
+        runCatching {
+            val cookieManager = CookieManager.getInstance()
+            cookieManager.setAcceptCookie(true)
+            cookieManager.setAcceptThirdPartyCookies(this, true)
+        }
+
         settings.javaScriptEnabled = true
         settings.domStorageEnabled = true
+        settings.databaseEnabled = true
         settings.setGeolocationEnabled(true)
+        settings.javaScriptCanOpenWindowsAutomatically = true
+        settings.setSupportMultipleWindows(true)
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.mediaPlaybackRequiresUserGesture = true
@@ -337,6 +447,36 @@ fun createConfiguredWebView(
                 },
                 onFormSubmitCallback = { selector ->
                     cb.onFormSubmit(selector)
+                },
+                onProxyHttpRequest = { requestId, reqUrl, reqMethod, headersJson, bodyText ->
+                    val targetVm = cb.vm
+                    val ua = cb.customUserAgent
+                    val hints = cb.customHeaders
+                    CoroutineScope(Dispatchers.IO).launch {
+                        val payloadJson = if (targetVm != null && targetVm.hasActiveVpnRoute) {
+                            VmProxyNetworkPool.executeBridgeHttp(
+                                vm = targetVm,
+                                url = reqUrl,
+                                method = reqMethod,
+                                headersJson = headersJson,
+                                bodyText = bodyText,
+                                customUserAgent = ua,
+                                customClientHints = hints
+                            )
+                        } else {
+                            JSONObject()
+                                .put("status", 0)
+                                .put("error", "No active VM VPN route")
+                                .toString()
+                        }
+                        val quotedId = JSONObject.quote(requestId)
+                        post {
+                            evaluateJavascript(
+                                "window.__dsResolveProxyHttp && window.__dsResolveProxyHttp($quotedId, $payloadJson);",
+                                null
+                            )
+                        }
+                    }
                 }
             ),
             "DroidSpaceBridge"
@@ -412,12 +552,61 @@ fun createConfiguredWebView(
         }
 
         webViewClient = object : WebViewClient() {
+            override fun shouldInterceptRequest(
+                view: WebView?,
+                request: WebResourceRequest?
+            ): WebResourceResponse? {
+                val currentVm = cb.vm ?: return null
+                if (!currentVm.hasActiveVpnRoute || request == null) return null
+                return VmProxyNetworkPool.interceptWebViewRequest(
+                    vm = currentVm,
+                    request = request,
+                    customUserAgent = cb.customUserAgent,
+                    customClientHints = cb.customHeaders
+                )
+            }
+
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
                 val next = request?.url?.toString() ?: return false
-                return !(next.startsWith("https://") || next.startsWith("http://"))
+                if (next.startsWith("https://", ignoreCase = true) ||
+                    next.startsWith("http://", ignoreCase = true) ||
+                    next.equals("about:blank", ignoreCase = true)
+                ) {
+                    return false
+                }
+                val fallback = extractIntentFallbackUrl(next)
+                if (fallback != null) {
+                    view?.post { view.loadUrl(fallback, cb.customHeaders) }
+                    return true
+                }
+                if (next.startsWith("intent://", ignoreCase = true) ||
+                    next.contains("com.google.android.gms", ignoreCase = true) ||
+                    next.startsWith("gms:", ignoreCase = true) ||
+                    next.startsWith("fido:", ignoreCase = true)
+                ) {
+                    cb.onPageError("GMS_DEVICE_CHECK_BLOCKED")
+                    return true
+                }
+                return true
+            }
+
+            override fun onLoadResource(view: WebView?, url: String?) {
+                val pageUrl = view?.url
+                if (!pageUrl.isNullOrBlank()) {
+                    if (cb.lastAudioGuardUrl != pageUrl) {
+                        cb.lastAudioGuardUrl = pageUrl
+                        view.evaluateJavascript(buildAudioStreamGuardJs(cb.allowAudio), null)
+                    }
+                    if (cb.spoofScript.isNotEmpty() && cb.lastSpoofedUrl != pageUrl) {
+                        cb.lastSpoofedUrl = pageUrl
+                        view.evaluateJavascript(cb.spoofScript, null)
+                    }
+                }
+                super.onLoadResource(view, url)
             }
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                cb.onTunnelError(null)
                 cb.lastSpoofedUrl = url
                 cb.lastAudioGuardUrl = url
                 view?.evaluateJavascript(buildAudioStreamGuardJs(cb.allowAudio), null)
@@ -450,7 +639,9 @@ fun createConfiguredWebView(
                 error: WebResourceError?
             ) {
                 if (request?.isForMainFrame == true) {
-                    cb.onPageError("Web error: ${error?.description ?: "Failed to load"}")
+                    val desc = error?.description?.toString().orEmpty()
+                    if (desc.contains("ERR_ABORTED", ignoreCase = true)) return
+                    cb.onPageError("Web error: ${desc.ifBlank { "Failed to load" }}")
                 }
             }
 
@@ -459,9 +650,27 @@ fun createConfiguredWebView(
                 request: WebResourceRequest?,
                 errorResponse: WebResourceResponse?
             ) {
-                if (request?.isForMainFrame == true && (errorResponse?.statusCode ?: 0) >= 400) {
-                    cb.onPageError("HTTP ${errorResponse?.statusCode}")
+                val code = errorResponse?.statusCode ?: 0
+                if (request?.isForMainFrame == true) {
+                    val tunnelHeader = errorResponse?.responseHeaders?.entries
+                        ?.firstOrNull { it.key.equals(VmProxyNetworkPool.TUNNEL_ERROR_HEADER, ignoreCase = true) }
+                        ?.value
+                    if (!tunnelHeader.isNullOrBlank()) {
+                        cb.onTunnelError(tunnelHeader)
+                        cb.onPageError(tunnelHeader)
+                    } else if (code >= 500 || code == 404) {
+                        cb.onPageError("HTTP $code")
+                    }
                 }
+            }
+
+            override fun onRenderProcessGone(
+                view: WebView?,
+                detail: RenderProcessGoneDetail?
+            ): Boolean {
+                onEvictCrashedView(view)
+                cb.onRenderProcessCrashed()
+                return true
             }
         }
 
@@ -469,14 +678,80 @@ fun createConfiguredWebView(
             override fun onProgressChanged(view: WebView?, newProgress: Int) {
                 cb.onProgressChanged(newProgress)
                 val u = view?.url
-                if (newProgress >= 5 && !u.isNullOrBlank() && cb.lastAudioGuardUrl != u) {
+                if (newProgress >= 1 && !u.isNullOrBlank() && cb.lastAudioGuardUrl != u) {
                     cb.lastAudioGuardUrl = u
                     view.evaluateJavascript(buildAudioStreamGuardJs(cb.allowAudio), null)
                 }
-                if (newProgress >= 20 && cb.spoofScript.isNotEmpty() && !u.isNullOrBlank() && cb.lastSpoofedUrl != u) {
+                if (newProgress >= 1 && cb.spoofScript.isNotEmpty() && !u.isNullOrBlank() && cb.lastSpoofedUrl != u) {
                     cb.lastSpoofedUrl = u
                     view.evaluateJavascript(cb.spoofScript, null)
                 }
+            }
+
+            override fun onCreateWindow(
+                view: WebView?,
+                isDialog: Boolean,
+                isUserGesture: Boolean,
+                resultMsg: Message?
+            ): Boolean {
+                val parent = view ?: return false
+                val hitUrl = runCatching { parent.hitTestResult?.extra }.getOrNull()
+                val transport = resultMsg?.obj as? WebView.WebViewTransport
+                if (transport != null) {
+                    val popupHolder = WebView(parent.context).apply {
+                        webViewClient = object : WebViewClient() {
+                            override fun shouldOverrideUrlLoading(
+                                popupView: WebView?,
+                                request: WebResourceRequest?
+                            ): Boolean {
+                                val target = request?.url?.toString().orEmpty()
+                                val resolved = when {
+                                    target.startsWith("https://", ignoreCase = true) ||
+                                        target.startsWith("http://", ignoreCase = true) -> target
+                                    else -> extractIntentFallbackUrl(target)
+                                }
+                                if (!resolved.isNullOrBlank()) {
+                                    parent.post { parent.loadUrl(resolved, cb.customHeaders) }
+                                } else if (target.startsWith("intent://", ignoreCase = true) ||
+                                    target.contains("com.google.android.gms", ignoreCase = true)
+                                ) {
+                                    parent.post { cb.onPageError("GMS_DEVICE_CHECK_BLOCKED") }
+                                }
+                                popupView?.post {
+                                    runCatching {
+                                        popupView.stopLoading()
+                                        popupView.destroy()
+                                    }
+                                }
+                                return true
+                            }
+
+                            override fun onRenderProcessGone(
+                                popupView: WebView?,
+                                detail: RenderProcessGoneDetail?
+                            ): Boolean {
+                                popupView?.post { runCatching { popupView.destroy() } }
+                                return true
+                            }
+                        }
+                    }
+                    popupHolder.postDelayed({
+                        runCatching {
+                            popupHolder.stopLoading()
+                            popupHolder.destroy()
+                        }
+                    }, 3500L)
+                    transport.webView = popupHolder
+                    resultMsg.sendToTarget()
+                    return true
+                }
+                if (!hitUrl.isNullOrBlank() &&
+                    (hitUrl.startsWith("https://", ignoreCase = true) || hitUrl.startsWith("http://", ignoreCase = true))
+                ) {
+                    parent.loadUrl(hitUrl, cb.customHeaders)
+                    return true
+                }
+                return false
             }
 
             override fun onGeolocationPermissionsShowPrompt(
@@ -489,6 +764,48 @@ fun createConfiguredWebView(
 
         loadUrl(initialUrl, cb.customHeaders)
     }
+}
+
+internal fun extractIntentFallbackUrl(rawUrl: String): String? {
+    val trimmed = rawUrl.trim()
+    if (trimmed.isEmpty()) return null
+    if (trimmed.startsWith("market://", ignoreCase = true)) {
+        val rest = trimmed.substringAfter("://").trimStart('/')
+        return when {
+            rest.startsWith("details", ignoreCase = true) || rest.startsWith("search", ignoreCase = true) ->
+                "https://play.google.com/store/apps/$rest"
+            else -> "https://play.google.com/store/apps"
+        }
+    }
+    if (!trimmed.startsWith("intent://", ignoreCase = true)) return null
+
+    // 1. Parse S.browser_fallback_url=...; or url=/link= inside Intent URI fragments
+    val fallbackMatch = Regex("""(?:^|[;#&])(?:S\.browser_fallback_url|browser_fallback_url|link|url)=([^;&]+)""")
+        .find(trimmed)
+    if (fallbackMatch != null) {
+        val decoded = runCatching { URLDecoder.decode(fallbackMatch.groupValues[1], "UTF-8") }.getOrNull()
+        if (!decoded.isNullOrBlank() &&
+            (decoded.startsWith("https://", ignoreCase = true) || decoded.startsWith("http://", ignoreCase = true))
+        ) {
+            return decoded
+        }
+    }
+
+    // 2. Fallback to Android Intent.parseUri when running inside Android runtime
+    val parsed = runCatching { Intent.parseUri(trimmed, Intent.URI_INTENT_SCHEME) }.getOrNull()
+    val extraFallback = parsed?.getStringExtra("browser_fallback_url")
+    if (!extraFallback.isNullOrBlank() &&
+        (extraFallback.startsWith("https://", ignoreCase = true) || extraFallback.startsWith("http://", ignoreCase = true))
+    ) {
+        return extraFallback
+    }
+    val dataUrl = parsed?.dataString
+    if (!dataUrl.isNullOrBlank() &&
+        (dataUrl.startsWith("https://", ignoreCase = true) || dataUrl.startsWith("http://", ignoreCase = true))
+    ) {
+        return dataUrl
+    }
+    return null
 }
 
 fun buildBrowserClientHints(
@@ -513,7 +830,7 @@ fun vmFingerprintSignature(
     engine: VirtualBrowserEngine,
     desktopMode: Boolean = false
 ): String =
-    "${vm.id}_${vm.androidVersionApi}_${vm.deviceModelCode}_${vm.manufacturer}_${vm.dpiScale}_${vm.ramGb}_${vm.cpuCores}_${vm.resolutionKey}_${vm.browserSpoofEnabled}_${engine.name}_${vm.personaCountry}_${vm.personaCity}_$desktopMode"
+    "${vm.id}_${vm.androidVersionApi}_${vm.deviceModelCode}_${vm.manufacturer}_${vm.dpiScale}_${vm.ramGb}_${vm.cpuCores}_${vm.resolutionKey}_${vm.browserSpoofEnabled}_${engine.name}_${vm.personaCountry}_${vm.personaCity}_${desktopMode}_${vm.vpnEnabled}_${vm.vpnProtocol}_${vm.vpnHost}_${vm.vpnPort}_${vm.vpnUsername}"
 
 internal fun buildAudioStreamGuardJs(allowAudio: Boolean): String {
     val allowStr = if (allowAudio) "true" else "false"

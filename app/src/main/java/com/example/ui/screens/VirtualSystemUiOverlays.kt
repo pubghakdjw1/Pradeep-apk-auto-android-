@@ -53,10 +53,12 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
+import com.example.model.VirtualIdentityCatalog
 import com.example.viewmodel.RuntimeOsState
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import java.util.TimeZone
 import kotlin.math.roundToInt
 
 @Composable
@@ -65,8 +67,19 @@ fun VirtualLockScreenOverlay(
     accent: Color,
     onUnlock: () -> Unit
 ) {
-    val clockText = remember { SimpleDateFormat("HH:mm", Locale.getDefault()).format(Date()) }
-    val dateText = remember { SimpleDateFormat("EEEE, MMMM d", Locale.getDefault()).format(Date()) }
+    val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
+        VirtualIdentityCatalog.resolveGeoTimezone(vm)
+    }
+    val clockText = remember(geo.timeZoneId) {
+        SimpleDateFormat("HH:mm", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone(geo.timeZoneId)
+        }.format(Date())
+    }
+    val dateText = remember(geo.timeZoneId) {
+        SimpleDateFormat("EEEE, MMMM d", Locale.US).apply {
+            timeZone = TimeZone.getTimeZone(geo.timeZoneId)
+        }.format(Date())
+    }
     var enteredPin by remember { mutableStateOf("") }
     var pinError by remember { mutableStateOf(false) }
 
@@ -92,7 +105,7 @@ fun VirtualLockScreenOverlay(
                 Text(dateText, style = MaterialTheme.typography.bodyLarge, color = Color(0xFFCBD5E1))
                 Spacer(Modifier.height(6.dp))
                 Text(
-                    "${vm.name} · ${vm.storageQuotaGb} GB Virtual Space",
+                    "${vm.name} · ${geo.city}, ${geo.country.code} (${geo.gmtLabel})",
                     style = MaterialTheme.typography.labelMedium,
                     color = accent
                 )

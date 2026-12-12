@@ -56,6 +56,7 @@ import androidx.compose.material.icons.filled.MonitorHeart
 import androidx.compose.material.icons.filled.NoteAlt
 import androidx.compose.material.icons.filled.OpenInFull
 import androidx.compose.material.icons.filled.PictureInPictureAlt
+import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
@@ -113,6 +114,7 @@ import com.example.R
 import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
+import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.FormFieldCategory
 import com.example.model.IconShapeOption
@@ -134,11 +136,13 @@ import com.example.ui.virtualapps.VirtualClockApp
 import com.example.ui.virtualapps.VirtualFilesApp
 import com.example.ui.virtualapps.VirtualNotesApp
 import com.example.ui.virtualapps.VirtualPackageManagerApp
+import com.example.ui.virtualapps.VirtualPlayStoreApp
 import com.example.ui.virtualapps.VirtualSettingsApp
 import com.example.ui.virtualapps.VirtualSketchApp
 import com.example.ui.virtualapps.VirtualSysMonApp
 import com.example.ui.virtualapps.VirtualTerminalApp
 import com.example.viewmodel.BootPhase
+import com.example.viewmodel.BrowserTabState
 import com.example.viewmodel.RuntimeOsState
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.SharedFlow
@@ -152,6 +156,7 @@ import kotlin.math.roundToInt
 fun VirtualOsShellScreen(
     vm: VirtualDeviceEntity,
     files: List<VirtualFileEntity>,
+    customApps: List<VirtualInstalledAppEntity> = emptyList(),
     storageBreakdown: StorageBreakdown?,
     runtime: RuntimeOsState,
     onUpdateVm: (VirtualDeviceEntity) -> Unit,
@@ -163,6 +168,7 @@ fun VirtualOsShellScreen(
     onCloseFloatingApp: () -> Unit,
     onExpandFloatingApp: () -> Unit,
     onLaunchApp: (VirtualAppId) -> Unit,
+    onLaunchCustomApp: (VirtualInstalledAppEntity) -> Unit = {},
     onVirtualBack: () -> Boolean,
     onVirtualHome: () -> Unit,
     onToggleRecents: () -> Unit,
@@ -179,6 +185,9 @@ fun VirtualOsShellScreen(
     onDeleteFile: (VirtualFileEntity) -> Unit,
     onInstallApp: (VirtualAppId) -> Unit,
     onUninstallApp: (VirtualAppId) -> Unit,
+    onInstallCustomApp: (String, String, String, String, String, Int, Int, String) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onUninstallCustomApp: (VirtualInstalledAppEntity) -> Unit = {},
+    onOpenUrlInBrowser: (String) -> Unit = {},
     onRunTerminalCommand: (String) -> Unit,
     onOpenCustomizer: () -> Unit,
     onReboot: () -> Unit,
@@ -283,14 +292,29 @@ fun VirtualOsShellScreen(
                         Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             VirtualWallpaperLayer(vm = vm)
 
-                            if (runtime.openAppId == null) {
+                            if (runtime.openCustomApp != null) {
+                                VirtualCustomAppContainer(
+                                    app = runtime.openCustomApp,
+                                    vm = vm,
+                                    accent = accent,
+                                    isDark = vm.forceDarkMode,
+                                    onShowMessage = onShowMessage,
+                                    onBackToHome = onVirtualHome,
+                                    onOpenInChrome = { onOpenUrlInBrowser(runtime.openCustomApp.launchUrl) },
+                                    onDisableVpn = {
+                                        onUpdateVm(vm.copy(vpnEnabled = false, vpnExitIp = "", vpnStatusLabel = "Direct"))
+                                    }
+                                )
+                            } else if (runtime.openAppId == null) {
                                 VirtualHomeScreen(
                                     vm = vm,
                                     installedApps = installedApps,
+                                    customApps = customApps,
                                     storageBreakdown = storageBreakdown,
                                     runtime = runtime,
                                     accent = accent,
                                     onLaunchApp = onLaunchApp,
+                                    onLaunchCustomApp = onLaunchCustomApp,
                                     onOpenDrawer = { onToggleAppDrawer(true) },
                                     onOpenCustomizer = onOpenCustomizer
                                 )
@@ -299,6 +323,7 @@ fun VirtualOsShellScreen(
                                     appId = runtime.openAppId,
                                     vm = vm,
                                     files = files,
+                                    customApps = customApps,
                                     storageBreakdown = storageBreakdown,
                                     runtime = runtime,
                                     accent = accent,
@@ -311,6 +336,10 @@ fun VirtualOsShellScreen(
                                     onDeleteFile = onDeleteFile,
                                     onInstallApp = onInstallApp,
                                     onUninstallApp = onUninstallApp,
+                                    onInstallCustomApp = onInstallCustomApp,
+                                    onUninstallCustomApp = onUninstallCustomApp,
+                                    onLaunchCustomApp = onLaunchCustomApp,
+                                    onOpenUrlInBrowser = onOpenUrlInBrowser,
                                     onLaunchApp = onLaunchApp,
                                     onRunTerminalCommand = onRunTerminalCommand,
                                     onOpenCustomizer = onOpenCustomizer,
@@ -369,10 +398,12 @@ fun VirtualOsShellScreen(
                             ) {
                                 VirtualAppDrawerOverlay(
                                     apps = installedApps,
+                                    customApps = customApps,
                                     accent = accent,
                                     isDark = vm.forceDarkMode,
                                     iconShape = IconShapeOption.fromKey(vm.iconShapeKey),
                                     onLaunchApp = onLaunchApp,
+                                    onLaunchCustomApp = onLaunchCustomApp,
                                     onClose = { onToggleAppDrawer(false) }
                                 )
                             }
@@ -803,10 +834,12 @@ internal fun VirtualWallpaperLayer(vm: VirtualDeviceEntity) {
 internal fun VirtualHomeScreen(
     vm: VirtualDeviceEntity,
     installedApps: List<VirtualAppSpec>,
+    customApps: List<VirtualInstalledAppEntity> = emptyList(),
     storageBreakdown: StorageBreakdown?,
     runtime: RuntimeOsState,
     accent: Color,
     onLaunchApp: (VirtualAppId) -> Unit,
+    onLaunchCustomApp: (VirtualInstalledAppEntity) -> Unit = {},
     onOpenDrawer: () -> Unit,
     onOpenCustomizer: () -> Unit
 ) {
@@ -893,6 +926,14 @@ internal fun VirtualHomeScreen(
                     onClick = { onLaunchApp(app.id) }
                 )
             }
+            items(customApps, key = { "custom_${it.id}_${it.packageName}" }) { custom ->
+                CustomAppIconTile(
+                    app = custom,
+                    fallbackAccent = accent,
+                    iconShape = iconShape,
+                    onClick = { onLaunchCustomApp(custom) }
+                )
+            }
         }
 
         Column(verticalArrangement = Arrangement.spacedBy(10.dp), horizontalAlignment = Alignment.CenterHorizontally) {
@@ -926,7 +967,7 @@ internal fun VirtualHomeScreen(
                 ) {
                     DockShortcutIcon(Icons.Default.Folder, "Files", accent, iconShape) { onLaunchApp(VirtualAppId.FILES) }
                     DockShortcutIcon(Icons.Default.Public, "Chrome", accent, iconShape) { onLaunchApp(VirtualAppId.BROWSER_CHROME) }
-                    DockShortcutIcon(Icons.Default.Terminal, "Shell", accent, iconShape) { onLaunchApp(VirtualAppId.TERMINAL) }
+                    DockShortcutIcon(Icons.Default.PlayArrow, "Play Store", Color(0xFF34D399), iconShape) { onLaunchApp(VirtualAppId.PLAY_STORE) }
                     DockShortcutIcon(Icons.Default.Settings, "Settings", accent, iconShape) { onLaunchApp(VirtualAppId.SETTINGS) }
                     DockShortcutIcon(Icons.Default.Tune, "Lab", accent, iconShape, onClick = onOpenCustomizer)
                 }
@@ -973,6 +1014,170 @@ private fun VirtualAppIconTile(
 }
 
 @Composable
+internal fun CustomAppIconTile(
+    app: VirtualInstalledAppEntity,
+    fallbackAccent: Color,
+    iconShape: IconShapeOption,
+    onClick: () -> Unit
+) {
+    val tint = remember(app.accentHex, fallbackAccent) {
+        runCatching { Color(android.graphics.Color.parseColor(app.accentHex)) }.getOrElse { fallbackAccent }
+    }
+    val initial = app.appName.trim().firstOrNull()?.uppercaseChar()?.toString() ?: "A"
+    Column(
+        modifier = Modifier
+            .clip(RoundedCornerShape(14.dp))
+            .clickable(onClick = onClick)
+            .padding(4.dp)
+            .testTag("custom_app_icon_${app.id}"),
+        horizontalAlignment = Alignment.CenterHorizontally,
+        verticalArrangement = Arrangement.spacedBy(6.dp)
+    ) {
+        Box(
+            modifier = Modifier
+                .size(54.dp)
+                .clip(RoundedCornerShape(percent = (iconShape.cornerFraction * 100).toInt()))
+                .background(tint.copy(alpha = 0.22f))
+                .border(1.dp, tint.copy(alpha = 0.6f), RoundedCornerShape(percent = (iconShape.cornerFraction * 100).toInt())),
+            contentAlignment = Alignment.Center
+        ) {
+            Text(
+                text = initial,
+                style = MaterialTheme.typography.titleLarge,
+                fontWeight = FontWeight.Bold,
+                color = tint
+            )
+        }
+        Text(
+            text = app.appName,
+            style = MaterialTheme.typography.labelSmall,
+            color = Color.White,
+            maxLines = 1,
+            overflow = TextOverflow.Ellipsis
+        )
+    }
+}
+
+@Composable
+internal fun VirtualCustomAppContainer(
+    app: VirtualInstalledAppEntity,
+    vm: VirtualDeviceEntity,
+    accent: Color,
+    isDark: Boolean,
+    onShowMessage: (String) -> Unit,
+    onBackToHome: () -> Unit,
+    onOpenInChrome: () -> Unit,
+    isMultiInstance: Boolean = false,
+    syncEvents: SharedFlow<MultiSyncCommand>? = null,
+    syncAllEnabled: Boolean = false,
+    syncInputMode: SyncInputMode = SyncInputMode.SMART_UNIQUE,
+    activeFieldCategory: FormFieldCategory? = null,
+    activeFieldEffectiveUnique: Boolean = true,
+    webViewPool: MultiWebViewPool? = null,
+    onEmitSync: (MultiSyncCommand) -> Unit = {},
+    onToggleSyncInputMode: () -> Unit = {},
+    onToggleActiveFieldUnique: () -> Unit = {},
+    onFieldEvent: (String, String, FormFieldCategory, String, Boolean) -> Unit = { _, _, _, _, _ -> },
+    onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
+    onFormSubmit: (String) -> Unit = {},
+    onWebCopy: (String) -> Unit = {},
+    onTriggerCopyAll: () -> Unit = {},
+    onTriggerPasteAll: (Boolean) -> Unit = {},
+    onTriggerGrabOtp: () -> Unit = {},
+    onToggleDesktopMode: () -> Unit = {},
+    onSavePassword: (String) -> Unit = {},
+    onSelectCountry: (IdentityCountry, Boolean) -> Unit = { _, _ -> },
+    onTriggerSmartFill: () -> Unit = {},
+    onShufflePersona: () -> Unit = {},
+    onWebViewportMeasured: (Int, Int) -> Unit = { _, _ -> },
+    onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> },
+    onBrowserError: (String?) -> Unit = {},
+    onDisableVpn: (() -> Unit)? = null
+) {
+    val appTint = remember(app.accentHex, accent) {
+        runCatching { Color(android.graphics.Color.parseColor(app.accentHex)) }.getOrElse { accent }
+    }
+    Column(modifier = Modifier.fillMaxSize().background(Color(0xFF0A101D))) {
+        Surface(color = Color(0xFF10192D), tonalElevation = 2.dp) {
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 10.dp, vertical = 6.dp),
+                verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.SpaceBetween
+            ) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp),
+                    modifier = Modifier.weight(1f)
+                ) {
+                    IconButton(onClick = onBackToHome, modifier = Modifier.size(34.dp)) {
+                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Close App", tint = Color.White, modifier = Modifier.size(18.dp))
+                    }
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "${app.appName} v${app.versionName}",
+                            style = MaterialTheme.typography.titleSmall,
+                            color = appTint,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                        Text(
+                            text = "${app.packageName} · ${if (vm.gmsEnabled) "GMS ${vm.gmsVersionName}" else "GMS Off"}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFF94A3B8),
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis
+                        )
+                    }
+                }
+                TextButton(onClick = onOpenInChrome, contentPadding = PaddingValues(horizontal = 8.dp, vertical = 2.dp)) {
+                    Text("Chrome", style = MaterialTheme.typography.labelSmall, color = appTint)
+                }
+            }
+        }
+        Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
+            VirtualBrowserApp(
+                vm = vm,
+                engine = VirtualBrowserEngine.CHROME,
+                accent = appTint,
+                isDark = isDark,
+                onShowMessage = onShowMessage,
+                isMultiInstance = isMultiInstance,
+                initialUrl = app.launchUrl,
+                browserTabs = listOf(BrowserTabState(tabId = "app_${app.id}", title = app.appName, url = app.launchUrl)),
+                activeTabId = "app_${app.id}",
+                syncEvents = syncEvents,
+                syncAllEnabled = syncAllEnabled,
+                syncInputMode = syncInputMode,
+                activeFieldCategory = activeFieldCategory,
+                activeFieldEffectiveUnique = activeFieldEffectiveUnique,
+                webViewPool = webViewPool,
+                onEmitSync = onEmitSync,
+                onToggleSyncInputMode = onToggleSyncInputMode,
+                onToggleActiveFieldUnique = onToggleActiveFieldUnique,
+                onFieldEvent = onFieldEvent,
+                onChoiceEvent = onChoiceEvent,
+                onFormSubmit = onFormSubmit,
+                onWebCopy = onWebCopy,
+                onTriggerCopyAll = onTriggerCopyAll,
+                onTriggerPasteAll = onTriggerPasteAll,
+                onTriggerGrabOtp = onTriggerGrabOtp,
+                onToggleDesktopMode = onToggleDesktopMode,
+                onSavePassword = onSavePassword,
+                onSelectCountry = onSelectCountry,
+                onTriggerSmartFill = onTriggerSmartFill,
+                onShufflePersona = onShufflePersona,
+                onWebViewportMeasured = onWebViewportMeasured,
+                onPageLoaded = onBrowserLoaded,
+                onPageError = onBrowserError,
+                onDisableVpn = onDisableVpn
+            )
+        }
+    }
+}
+
+@Composable
 private fun DockShortcutIcon(
     icon: ImageVector,
     label: String,
@@ -997,6 +1202,7 @@ internal fun VirtualAppHost(
     appId: VirtualAppId,
     vm: VirtualDeviceEntity,
     files: List<VirtualFileEntity>,
+    customApps: List<VirtualInstalledAppEntity> = emptyList(),
     storageBreakdown: StorageBreakdown?,
     runtime: RuntimeOsState,
     accent: Color,
@@ -1009,6 +1215,10 @@ internal fun VirtualAppHost(
     onDeleteFile: (VirtualFileEntity) -> Unit,
     onInstallApp: (VirtualAppId) -> Unit,
     onUninstallApp: (VirtualAppId) -> Unit,
+    onInstallCustomApp: (String, String, String, String, String, Int, Int, String) -> Unit = { _, _, _, _, _, _, _, _ -> },
+    onUninstallCustomApp: (VirtualInstalledAppEntity) -> Unit = {},
+    onLaunchCustomApp: (VirtualInstalledAppEntity) -> Unit = {},
+    onOpenUrlInBrowser: (String) -> Unit = {},
     onLaunchApp: (VirtualAppId) -> Unit,
     onRunTerminalCommand: (String) -> Unit,
     onOpenCustomizer: () -> Unit,
@@ -1114,7 +1324,10 @@ internal fun VirtualAppHost(
                 onShufflePersona = onShufflePersona,
                 onWebViewportMeasured = onWebViewportMeasured,
                 onPageLoaded = onBrowserLoaded,
-                onPageError = onBrowserError
+                onPageError = onBrowserError,
+                onDisableVpn = {
+                    onUpdateVm(vm.copy(vpnEnabled = false, vpnExitIp = "", vpnStatusLabel = "Direct"))
+                }
             )
         }
         VirtualAppId.TERMINAL -> VirtualTerminalApp(
@@ -1128,9 +1341,38 @@ internal fun VirtualAppHost(
             vm = vm,
             accent = accent,
             isDark = vm.forceDarkMode,
+            installedCustomApps = customApps,
             onInstall = onInstallApp,
             onUninstall = onUninstallApp,
-            onOpenApp = onLaunchApp
+            onOpenApp = onLaunchApp,
+            onLaunchCustomApp = onLaunchCustomApp,
+            onUninstallCustomApp = onUninstallCustomApp
+        )
+        VirtualAppId.PLAY_STORE -> VirtualPlayStoreApp(
+            vm = vm,
+            installedCustomApps = customApps,
+            accent = accent,
+            isDark = vm.forceDarkMode,
+            initialTab = 0,
+            onInstallCustomApp = onInstallCustomApp,
+            onUninstallCustomApp = onUninstallCustomApp,
+            onLaunchCustomApp = onLaunchCustomApp,
+            onOpenUrlInBrowser = onOpenUrlInBrowser,
+            onUpdateVm = onUpdateVm,
+            onShowMessage = onShowMessage
+        )
+        VirtualAppId.PLAY_SERVICES -> VirtualPlayStoreApp(
+            vm = vm,
+            installedCustomApps = customApps,
+            accent = accent,
+            isDark = vm.forceDarkMode,
+            initialTab = 2,
+            onInstallCustomApp = onInstallCustomApp,
+            onUninstallCustomApp = onUninstallCustomApp,
+            onLaunchCustomApp = onLaunchCustomApp,
+            onOpenUrlInBrowser = onOpenUrlInBrowser,
+            onUpdateVm = onUpdateVm,
+            onShowMessage = onShowMessage
         )
         VirtualAppId.NOTES -> VirtualNotesApp(
             files = files,
@@ -1154,10 +1396,12 @@ internal fun VirtualAppHost(
 @Composable
 internal fun VirtualAppDrawerOverlay(
     apps: List<VirtualAppSpec>,
+    customApps: List<VirtualInstalledAppEntity> = emptyList(),
     accent: Color,
     isDark: Boolean,
     iconShape: IconShapeOption,
     onLaunchApp: (VirtualAppId) -> Unit,
+    onLaunchCustomApp: (VirtualInstalledAppEntity) -> Unit = {},
     onClose: () -> Unit
 ) {
     Surface(
@@ -1170,7 +1414,7 @@ internal fun VirtualAppDrawerOverlay(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text("App Drawer (${apps.size})", style = MaterialTheme.typography.titleLarge)
+                Text("App Drawer (${apps.size + customApps.size})", style = MaterialTheme.typography.titleLarge)
                 IconButton(onClick = onClose) {
                     Icon(Icons.Default.Close, contentDescription = "Close Drawer")
                 }
@@ -1189,6 +1433,14 @@ internal fun VirtualAppDrawerOverlay(
                         onClick = { onLaunchApp(app.id) }
                     )
                 }
+                items(customApps, key = { "drawer_custom_${it.id}_${it.packageName}" }) { custom ->
+                    CustomAppIconTile(
+                        app = custom,
+                        fallbackAccent = accent,
+                        iconShape = iconShape,
+                        onClick = { onLaunchCustomApp(custom) }
+                    )
+                }
             }
         }
     }
@@ -1199,7 +1451,7 @@ internal fun VirtualRecentsOverlay(
     recentApps: List<VirtualAppId>,
     accent: Color,
     onSelectApp: (VirtualAppId) -> Unit,
-    onFloatApp: (VirtualAppId) -> Unit,
+    onFloatApp: ((VirtualAppId) -> Unit)? = null,
     onCloseApp: (VirtualAppId) -> Unit,
     onClearAll: () -> Unit,
     onDismiss: () -> Unit
@@ -1254,8 +1506,10 @@ internal fun VirtualRecentsOverlay(
                                     Text("${spec.ramMb} MB active RAM", style = MaterialTheme.typography.labelSmall, color = accent)
                                 }
                                 Row {
-                                    IconButton(onClick = { onFloatApp(appId) }) {
-                                        Icon(Icons.Default.PictureInPictureAlt, contentDescription = "Float Window", tint = accent)
+                                    if (onFloatApp != null) {
+                                        IconButton(onClick = { onFloatApp(appId) }) {
+                                            Icon(Icons.Default.PictureInPictureAlt, contentDescription = "Float Window", tint = accent)
+                                        }
                                     }
                                     IconButton(onClick = { onCloseApp(appId) }) {
                                         Icon(Icons.Default.Close, contentDescription = "Close app", tint = Color(0xFFFB7185))
@@ -1343,6 +1597,8 @@ private fun appIconAndColor(id: VirtualAppId, accent: Color): Pair<ImageVector, 
     VirtualAppId.BROWSER_BRAVE -> Icons.Default.Shield to Color(0xFFFB542B)
     VirtualAppId.TERMINAL -> Icons.Default.Terminal to Color(0xFF34D399)
     VirtualAppId.APP_VAULT -> Icons.Default.Storefront to Color(0xFFA78BFA)
+    VirtualAppId.PLAY_STORE -> Icons.Default.PlayArrow to Color(0xFF34D399)
+    VirtualAppId.PLAY_SERVICES -> Icons.Default.Shield to Color(0xFF4285F4)
     VirtualAppId.NOTES -> Icons.Default.NoteAlt to Color(0xFFFBBF24)
     VirtualAppId.SYS_MON -> Icons.Default.MonitorHeart to Color(0xFFFB7185)
     VirtualAppId.CALCULATOR -> Icons.Default.Calculate to Color(0xFF38BDF8)

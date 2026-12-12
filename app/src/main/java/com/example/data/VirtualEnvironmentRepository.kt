@@ -9,8 +9,10 @@ import androidx.datastore.preferences.preferencesDataStore
 import com.example.data.db.VirtualDao
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
+import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.DeviceBrandCatalog
+import com.example.model.GmsVersionPreset
 import com.example.model.ResolutionPreset
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualAppCatalog
@@ -76,6 +78,9 @@ class VirtualEnvironmentRepository(
     fun observeAllFiles(vmId: Long): Flow<List<VirtualFileEntity>> =
         dao.observeAllFilesForVm(vmId)
 
+    fun observeCustomApps(vmId: Long): Flow<List<VirtualInstalledAppEntity>> =
+        dao.observeCustomAppsForVm(vmId)
+
     suspend fun setHostDarkTheme(enabled: Boolean) {
         context.hostPrefsDataStore.edit { it[keyHostDark] = enabled }
     }
@@ -110,6 +115,7 @@ class VirtualEnvironmentRepository(
     ): Long {
         val storageGb = customStorageGb ?: template.storageGb
         val version = VirtualAndroidVersion.fromApi(customAndroidApi ?: template.androidApi)
+        val gmsPreset = GmsVersionPreset.recommendedForApi(version.apiLevel)
         val persona = VirtualIdentityCatalog.generateUniquePersona()
         val vm = VirtualDeviceEntity(
             name = customName?.takeIf { it.isNotBlank() } ?: template.title,
@@ -146,7 +152,12 @@ class VirtualEnvironmentRepository(
             personaCountry = persona.country,
             personaDob = persona.dob,
             personaGender = persona.gender,
-            personaPassword = persona.defaultPassword
+            personaPassword = persona.defaultPassword,
+            gmsEnabled = true,
+            gmsVersionName = gmsPreset.versionName,
+            gmsVersionCode = gmsPreset.versionCode,
+            playStoreVersion = gmsPreset.playStoreVersion,
+            gsfId = VirtualIdentityCatalog.generateGsfIdHex()
         )
         val newId = dao.insertDevice(vm)
         seedDefaultVirtualFilesystem(newId, vm)
@@ -174,6 +185,7 @@ class VirtualEnvironmentRepository(
             WallpaperOption.NEON_CIRCUIT
         ).random()
         val persona = VirtualIdentityCatalog.generateUniquePersona()
+        val gmsPreset = GmsVersionPreset.recommendedForApi(version.apiLevel)
 
         val vm = VirtualDeviceEntity(
             name = customName?.takeIf { it.isNotBlank() } ?: "$modelName (${version.label})",
@@ -210,7 +222,12 @@ class VirtualEnvironmentRepository(
             personaCountry = persona.country,
             personaDob = persona.dob,
             personaGender = persona.gender,
-            personaPassword = persona.defaultPassword
+            personaPassword = persona.defaultPassword,
+            gmsEnabled = true,
+            gmsVersionName = gmsPreset.versionName,
+            gmsVersionCode = gmsPreset.versionCode,
+            playStoreVersion = gmsPreset.playStoreVersion,
+            gsfId = VirtualIdentityCatalog.generateGsfIdHex()
         )
         val newId = dao.insertDevice(vm)
         seedDefaultVirtualFilesystem(newId, vm)
@@ -236,11 +253,15 @@ class VirtualEnvironmentRepository(
             personaDob = freshPersona.dob,
             personaGender = freshPersona.gender,
             personaPassword = freshPersona.defaultPassword,
+            gsfId = VirtualIdentityCatalog.generateGsfIdHex(),
             createdAt = System.currentTimeMillis(),
             lastBootedAt = 0L
         )
         val newId = dao.insertDevice(cloned)
         seedDefaultVirtualFilesystem(newId, cloned)
+        dao.getCustomAppsForVm(source.id).forEach { app ->
+            dao.insertCustomApp(app.copy(id = 0, vmId = newId, installedAt = System.currentTimeMillis()))
+        }
         ensureSandboxDir(newId)
         return newId
     }
@@ -255,6 +276,7 @@ class VirtualEnvironmentRepository(
     }
 
     suspend fun deleteVm(vmId: Long) {
+        dao.deleteCustomAppsForVm(vmId)
         dao.deleteDeviceById(vmId)
         val dir = File(context.filesDir, "virtual_vms/vm_$vmId")
         if (dir.exists()) dir.deleteRecursively()
@@ -307,6 +329,11 @@ class VirtualEnvironmentRepository(
             dao.deleteFilesUnderPath(file.vmId, childPrefix)
         }
         dao.deleteFileById(file.id)
+        runCatching {
+            val safeRel = file.parentPath.trimStart('/')
+            val target = File(context.filesDir, "virtual_vms/vm_${file.vmId}/$safeRel/${file.name}")
+            if (target.exists()) target.deleteRecursively()
+        }
     }
 
     suspend fun clearVmCache(vmId: Long) {
@@ -338,9 +365,51 @@ class VirtualEnvironmentRepository(
         dao.updateDevice(device.copy(installedPackagesCsv = current.joinToString(",")))
     }
 
+    suspend fun installCustomApp(
+        vmId: Long,
+        appName: String,
+        packageName: String,
+        launchUrl: String,
+        category: String = "Web App",
+        versionName: String = "1.0.0",
+        storageMb: Int = 64,
+        ramMb: Int = 96,
+        accentHex: String = "#22D3EE"
+    ): Long {
+        val cleanUrl = VirtualAppCatalog.normalizeLaunchUrl(launchUrl)
+        val cleanName = appName.trim().ifBlank { "Custom App" }
+        val cleanPkg = packageName.trim().ifBlank {
+            "com.virtual.app.${cleanName.lowercase().filter { it.isLetterOrDigit() }.ifBlank { "web" }}"
+        }
+        val existing = dao.getCustomAppsForVm(vmId).find {
+            it.packageName.equals(cleanPkg, ignoreCase = true) ||
+                it.launchUrl.equals(cleanUrl, ignoreCase = true)
+        }
+        if (existing != null) return existing.id
+        return dao.insertCustomApp(
+            VirtualInstalledAppEntity(
+                vmId = vmId,
+                appName = cleanName,
+                packageName = cleanPkg,
+                launchUrl = cleanUrl,
+                category = category,
+                versionName = versionName,
+                storageMb = storageMb,
+                ramMb = ramMb,
+                accentHex = accentHex,
+                installedAt = System.currentTimeMillis()
+            )
+        )
+    }
+
+    suspend fun uninstallCustomApp(appId: Long) {
+        dao.deleteCustomAppById(appId)
+    }
+
     fun calculateStorageBreakdown(
         device: VirtualDeviceEntity,
-        files: List<VirtualFileEntity>
+        files: List<VirtualFileEntity>,
+        customApps: List<VirtualInstalledAppEntity> = emptyList()
     ): StorageBreakdown {
         val version = VirtualAndroidVersion.fromApi(device.androidVersionApi)
         val baseSystemMb = when {
@@ -354,9 +423,11 @@ class VirtualEnvironmentRepository(
             else -> 2620f
         }.coerceAtMost(device.systemPartitionMb.toFloat() * 0.85f)
 
-        val appsMb = device.installedPackages.sumOf { pkg ->
+        val systemAndPreinstalledMb = device.installedPackages.sumOf { pkg ->
             VirtualAppId.fromPackage(pkg)?.let { VirtualAppCatalog.specFor(it).storageMb } ?: 0
-        }.toFloat()
+        }
+        val userAppsMb = customApps.sumOf { it.storageMb }
+        val appsMb = (systemAndPreinstalledMb + userAppsMb).toFloat()
 
         var fileDocsMediaMb = 0f
         var cacheMb = 0f
@@ -409,6 +480,10 @@ class VirtualEnvironmentRepository(
             ro.build.version.sdk=${vm.androidVersionApi}
             ro.build.display.id=${vm.buildNumber}
             ro.sf.lcd_density=${vm.dpiScale}
+            ro.com.google.gmsversion=${vm.gmsVersionName}
+            persist.gms.enabled=${vm.gmsEnabled}
+            persist.gms.gsf_id=${vm.gsfId}
+            persist.vending.version=${vm.playStoreVersion}
             dalvik.vm.heapsize=${vm.ramGb * 256}m
             persist.droidspace.storage_gb=${vm.storageQuotaGb}
         """.trimIndent()

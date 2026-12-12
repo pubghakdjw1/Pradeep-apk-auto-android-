@@ -66,15 +66,40 @@ data class VirtualDeviceEntity(
     val personaDob: String = "1999-06-14",
     val personaGender: String = "Male",
     val personaPassword: String = "Aar#8421!",
+    // Per-VM Dedicated VPN / Proxy IP Routing
+    val vpnEnabled: Boolean = false,
+    val vpnProtocol: String = "HTTP",
+    val vpnHost: String = "",
+    val vpnPort: Int = 0,
+    val vpnUsername: String = "",
+    val vpnPassword: String = "",
+    val vpnExitIp: String = "",
+    val vpnExitCountry: String = "",
+    val vpnLatencyMs: Int = 0,
+    val vpnStatusLabel: String = "Direct",
+    // Google Play Services (GMS Core) & Play Store Versioning
+    val gmsEnabled: Boolean = true,
+    val gmsVersionName: String = "25.08.33",
+    val gmsVersionCode: Long = 250833038L,
+    val playStoreVersion: String = "45.1.12-31",
+    val gsfId: String = "3A9F82C1D4E07B12",
     val lastBootedAt: Long = 0L,
     val createdAt: Long = System.currentTimeMillis()
 ) {
     val installedPackages: List<String>
-        get() = installedPackagesCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+        get() {
+            val base = installedPackagesCsv.split(",").map { it.trim() }.filter { it.isNotEmpty() }
+            val required = listOf("com.android.vending", "com.google.android.gms")
+            val missing = required.filterNot { it in base }
+            return if (missing.isEmpty()) base else missing + base
+        }
 
     val totalQuotaMb: Long
         get() = storageQuotaGb.toLong() * 1024L
 
     val personaFullName: String
         get() = "$personaFirstName $personaLastName".trim()
+
+    val hasActiveVpnRoute: Boolean
+        get() = vpnEnabled && vpnHost.isNotBlank() && vpnPort in 1..65535
 }

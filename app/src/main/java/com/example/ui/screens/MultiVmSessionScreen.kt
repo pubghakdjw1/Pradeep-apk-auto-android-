@@ -92,6 +92,7 @@ import androidx.compose.ui.viewinterop.AndroidView
 import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualFileEntity
+import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.FormFieldCategory
 import com.example.model.IconShapeOption
@@ -123,9 +124,12 @@ import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Schedule
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.FilterChip
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.RadioButton
+import androidx.compose.material3.Switch
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
@@ -141,7 +145,7 @@ private enum class StageSplitMode { BALANCED, FOCUS_FRONT, EXPAND_QUEUE }
 @Composable
 fun MultiVmSessionScreen(
     uiState: DroidSpaceUiState,
-    calculateStorage: (VirtualDeviceEntity, List<VirtualFileEntity>) -> StorageBreakdown,
+    calculateStorage: (VirtualDeviceEntity, List<VirtualFileEntity>, List<VirtualInstalledAppEntity>) -> StorageBreakdown,
     syncEvents: SharedFlow<MultiSyncCommand>,
     onEmitBrowserSync: (MultiSyncCommand) -> Unit,
     onBroadcastUrl: (String) -> Unit,
@@ -164,6 +168,12 @@ fun MultiVmSessionScreen(
     onSelectCountry: (Long, IdentityCountry, Boolean) -> Unit,
     onAssignMixedCountries: () -> Unit,
     onOpenMapsPerCountry: () -> Unit,
+    onAutoAssignUniqueVpnIps: (Boolean) -> Unit,
+    onEnableOrbotMultiVpn: () -> Unit,
+    onApplyBulkProxies: (String, Boolean) -> Unit,
+    onTestVmVpnIp: (Long) -> Unit,
+    onToggleVmVpn: (Long) -> Unit,
+    onDisableAllVpn: () -> Unit,
     onCopyAllVault: () -> Unit,
     onSaveAllVaultToFiles: () -> Unit,
     onTriggerSmartAutoFill: (Long) -> Unit,
@@ -175,12 +185,14 @@ fun MultiVmSessionScreen(
     onAddVm: (Long) -> Unit,
     onRemoveVm: (Long) -> Unit,
     onRebootAll: () -> Unit,
+    onRebootSingleVm: (Long) -> Unit,
     onPowerOffAll: () -> Unit,
     onReportBrowserLoaded: (Long, String, String, String?) -> Unit,
     onReportBrowserError: (Long, String?) -> Unit,
     onUpdateVm: (Long, VirtualDeviceEntity) -> Unit,
     onClearCache: (Long) -> Unit,
     onLaunchApp: (Long, VirtualAppId) -> Unit,
+    onLaunchCustomApp: (Long, VirtualInstalledAppEntity) -> Unit,
     onVirtualBack: (Long) -> Boolean,
     onVirtualHome: (Long) -> Unit,
     onToggleRecents: (Long) -> Unit,
@@ -199,6 +211,9 @@ fun MultiVmSessionScreen(
     onDeleteFile: (Long, VirtualFileEntity) -> Unit,
     onInstallApp: (Long, VirtualAppId) -> Unit,
     onUninstallApp: (Long, VirtualAppId) -> Unit,
+    onInstallCustomApp: (Long, String, String, String, String, String, Int, Int, String) -> Unit,
+    onUninstallCustomApp: (Long, VirtualInstalledAppEntity) -> Unit,
+    onOpenUrlInBrowser: (Long, String) -> Unit,
     onRunTerminalCommand: (Long, String) -> Unit,
     onOpenCustomizer: (Long) -> Unit,
     onShowMessage: (String) -> Unit
@@ -227,6 +242,7 @@ fun MultiVmSessionScreen(
     var showAllVaultDialog by remember { mutableStateOf(false) }
     var showGuideDialog by remember { mutableStateOf(false) }
     var showDelayDialog by remember { mutableStateOf(false) }
+    var showMasterVpnDialog by remember { mutableStateOf(false) }
     var frontWebViewportPx by remember { mutableStateOf(0 to 0) }
     var masterUrlInput by remember { mutableStateOf("https://mydevice.io") }
 
@@ -481,6 +497,25 @@ fun MultiVmSessionScreen(
                         },
                         modifier = Modifier.testTag("master_country_chip")
                     )
+                    val activeVpnCount = runningVms.count { it.hasActiveVpnRoute }
+                    AssistChip(
+                        onClick = { showMasterVpnDialog = true },
+                        leadingIcon = {
+                            Icon(
+                                imageVector = Icons.Default.Security,
+                                contentDescription = null,
+                                modifier = Modifier.size(14.dp),
+                                tint = if (activeVpnCount > 0) Color(0xFF34D399) else Color(0xFFFBBF24)
+                            )
+                        },
+                        label = {
+                            Text(
+                                text = if (ms.isVpnOperationBusy) "VPN: Syncing..." else "VPN: $activeVpnCount/${runningVms.size}",
+                                style = MaterialTheme.typography.labelSmall
+                            )
+                        },
+                        modifier = Modifier.testTag("master_vpn_chip")
+                    )
                     AssistChip(
                         onClick = { onTriggerSmartAutoFill(anchorId) },
                         leadingIcon = { Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF34D399)) },
@@ -516,6 +551,8 @@ fun MultiVmSessionScreen(
                         label = { Text("Google Maps", style = MaterialTheme.typography.labelSmall) },
                         modifier = Modifier.testTag("master_maps_chip")
                     )
+                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_STORE) }, label = { Text("Play Store", style = MaterialTheme.typography.labelSmall) })
+                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_SERVICES) }, label = { Text("GMS", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onBroadcastUrl("https://10minutemail.com") }, label = { Text("10MinMail", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onBroadcastUrl("https://mydevice.io") }, label = { Text("MyDevice.io", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.BROWSER_CHROME) }, label = { Text("Chrome", style = MaterialTheme.typography.labelSmall) })
@@ -603,11 +640,14 @@ fun MultiVmSessionScreen(
                         )
                         .background(Color.Black)
                 ) {
+                    val frontFiles = uiState.multiVmFiles[frontVm.id].orEmpty()
+                    val frontCustomApps = uiState.multiVmCustomApps[frontVm.id].orEmpty()
                     FrontDeviceStage(
                         vm = frontVm,
                         runtime = frontRt,
-                        files = uiState.multiVmFiles[frontVm.id].orEmpty(),
-                        storage = calculateStorage(frontVm, uiState.multiVmFiles[frontVm.id].orEmpty()),
+                        files = frontFiles,
+                        customApps = frontCustomApps,
+                        storage = calculateStorage(frontVm, frontFiles, frontCustomApps),
                         accent = frontAccent,
                         syncAllEnabled = ms.syncAllEnabled,
                         syncInputMode = ms.syncInputMode,
@@ -643,6 +683,7 @@ fun MultiVmSessionScreen(
                         onUpdateVm = { onUpdateVm(frontVm.id, it) },
                         onClearCache = { onClearCache(frontVm.id) },
                         onLaunchApp = { onLaunchApp(frontVm.id, it) },
+                        onLaunchCustomApp = { onLaunchCustomApp(frontVm.id, it) },
                         onVirtualBack = { onVirtualBack(frontVm.id) },
                         onVirtualHome = { onVirtualHome(frontVm.id) },
                         onToggleRecents = { onToggleRecents(frontVm.id) },
@@ -661,8 +702,14 @@ fun MultiVmSessionScreen(
                         onDeleteFile = { onDeleteFile(frontVm.id, it) },
                         onInstallApp = { onInstallApp(frontVm.id, it) },
                         onUninstallApp = { onUninstallApp(frontVm.id, it) },
+                        onInstallCustomApp = { appName, pkg, url, cat, verName, stMb, rMb, hex ->
+                            onInstallCustomApp(frontVm.id, appName, pkg, url, cat, verName, stMb, rMb, hex)
+                        },
+                        onUninstallCustomApp = { onUninstallCustomApp(frontVm.id, it) },
+                        onOpenUrlInBrowser = { onOpenUrlInBrowser(frontVm.id, it) },
                         onRunTerminalCommand = { onRunTerminalCommand(frontVm.id, it) },
                         onOpenCustomizer = { onOpenCustomizer(frontVm.id) },
+                        onRebootSingle = { onRebootSingleVm(frontVm.id) },
                         onShowMessage = onShowMessage
                     )
                 }
@@ -788,7 +835,7 @@ fun MultiVmSessionScreen(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Updates all active devices with unique country names, addresses, phones, matching IANA Timezone, Date/Time, Locale & Google Maps GPS.",
+                        text = "1-Click Country Auto-Sync: Automatically sets matching unique Country Names, Addresses, Phones, IANA Timezone, Date/Time, Locale, Google Maps GPS AND fetches unique Country VPN IPs together.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1001,6 +1048,216 @@ fun MultiVmSessionScreen(
             }
         )
     }
+
+    if (showMasterVpnDialog) {
+        var syncCountryToVpn by remember { mutableStateOf(true) }
+        var showBulkInput by remember { mutableStateOf(false) }
+        var bulkProxyText by remember { mutableStateOf("") }
+        AlertDialog(
+            onDismissRequest = { showMasterVpnDialog = false },
+            title = {
+                Text("Per-Device Unique VPN / IP (${runningVms.count { it.hasActiveVpnRoute }}/${runningVms.size})")
+            },
+            text = {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    if (ms.isVpnOperationBusy) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                    }
+                    if (ms.vpnOperationStatus.isNotBlank()) {
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.surfaceVariant,
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = ms.vpnOperationStatus,
+                                style = MaterialTheme.typography.labelMedium,
+                                color = Color(0xFF38BDF8),
+                                modifier = Modifier.padding(8.dp)
+                            )
+                        }
+                    }
+
+                    Surface(
+                        shape = RoundedCornerShape(10.dp),
+                        color = Color(0xFF1E293B),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = "Note: Free public proxies can be offline or blocked by mobile ISPs. For reliable per-device exit IPs, paste private HTTP/SOCKS5 proxies ('Custom Proxies') or start the Orbot (Tor) app on host 127.0.0.1:9050.",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = Color(0xFFCBD5E1),
+                            modifier = Modifier.padding(8.dp)
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Sync Country, Timezone & GPS to Proxy", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                "Auto-aligns each device's clock & location to its proxy country",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = syncCountryToVpn,
+                            onCheckedChange = { syncCountryToVpn = it }
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Button(
+                            onClick = { onAutoAssignUniqueVpnIps(syncCountryToVpn) },
+                            enabled = !ms.isVpnOperationBusy,
+                            modifier = Modifier.weight(1f).testTag("vpn_auto_fetch_btn")
+                        ) {
+                            Text("Auto-Fetch IPs", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onEnableOrbotMultiVpn,
+                            enabled = !ms.isVpnOperationBusy,
+                            modifier = Modifier.weight(1f).testTag("vpn_orbot_multi_btn")
+                        ) {
+                            Text("Orbot / Tor", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        OutlinedButton(
+                            onClick = { showBulkInput = !showBulkInput },
+                            modifier = Modifier.weight(1f).testTag("vpn_toggle_bulk_btn")
+                        ) {
+                            Text(if (showBulkInput) "Hide List" else "Custom Proxies", style = MaterialTheme.typography.labelSmall)
+                        }
+                        OutlinedButton(
+                            onClick = onDisableAllVpn,
+                            enabled = !ms.isVpnOperationBusy,
+                            modifier = Modifier.weight(1f).testTag("vpn_disable_all_btn")
+                        ) {
+                            Text("All Direct", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+
+                    if (showBulkInput) {
+                        OutlinedTextField(
+                            value = bulkProxyText,
+                            onValueChange = { bulkProxyText = it },
+                            label = { Text("Paste 1 proxy per line") },
+                            placeholder = { Text("ip:port or socks5://user:pass@host:port") },
+                            minLines = 3,
+                            maxLines = 5,
+                            modifier = Modifier.fillMaxWidth().testTag("vpn_bulk_input")
+                        )
+                        Button(
+                            onClick = { onApplyBulkProxies(bulkProxyText, syncCountryToVpn) },
+                            enabled = bulkProxyText.isNotBlank() && !ms.isVpnOperationBusy,
+                            modifier = Modifier.fillMaxWidth().testTag("vpn_apply_bulk_btn")
+                        ) {
+                            Text("Apply & Verify Custom List")
+                        }
+                    }
+
+                    Text(
+                        text = "Active Devices (${runningVms.size})",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
+
+                    Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                        runningVms.forEachIndexed { idx, dev ->
+                            Surface(
+                                shape = RoundedCornerShape(10.dp),
+                                color = MaterialTheme.colorScheme.surfaceVariant,
+                                modifier = Modifier.fillMaxWidth()
+                            ) {
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(horizontal = 8.dp, vertical = 6.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Column(modifier = Modifier.weight(1f)) {
+                                        Text(
+                                            text = "#${idx + 1} ${dev.name}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = FontWeight.Bold,
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                        val routeLine = when {
+                                            dev.hasActiveVpnRoute && dev.vpnExitIp.isNotBlank() ->
+                                                "${dev.vpnExitIp} (${dev.vpnExitCountry.ifBlank { "VPN" }}) · ${dev.vpnLatencyMs}ms"
+                                            dev.hasActiveVpnRoute ->
+                                                "${dev.vpnProtocol}: ${dev.vpnHost}:${dev.vpnPort} (${dev.vpnStatusLabel})"
+                                            else ->
+                                                "NO VPN · Direct Host IP (${dev.vpnStatusLabel})"
+                                        }
+                                        Text(
+                                            text = routeLine,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = if (dev.hasActiveVpnRoute) Color(0xFF34D399) else Color(0xFFFB7185),
+                                            maxLines = 1,
+                                            overflow = TextOverflow.Ellipsis
+                                        )
+                                    }
+                                    IconButton(
+                                        onClick = { onTestVmVpnIp(dev.id) },
+                                        modifier = Modifier.size(32.dp)
+                                    ) {
+                                        Icon(
+                                            imageVector = Icons.Default.Refresh,
+                                            contentDescription = "Test ${dev.name} IP",
+                                            modifier = Modifier.size(16.dp)
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = { onToggleVmVpn(dev.id) },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text(
+                                            text = if (dev.vpnEnabled) "ON" else "OFF",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.Bold,
+                                            color = if (dev.vpnEnabled) Color(0xFF34D399) else Color(0xFF94A3B8)
+                                        )
+                                    }
+                                    TextButton(
+                                        onClick = {
+                                            showMasterVpnDialog = false
+                                            onOpenCustomizer(dev.id)
+                                        },
+                                        contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)
+                                    ) {
+                                        Text("Edit", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            },
+            confirmButton = {
+                TextButton(onClick = { showMasterVpnDialog = false }) { Text("Close") }
+            }
+        )
+    }
 }
 
 @Composable
@@ -1132,11 +1389,16 @@ private fun WorkerQueueRow(
                 }
 
                 val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
+                val vpnBadge = when {
+                    vm.hasActiveVpnRoute && vm.vpnExitIp.isNotBlank() -> vm.vpnExitIp
+                    vm.hasActiveVpnRoute -> vm.vpnHost
+                    else -> "NO-VPN"
+                }
                 val clipBadge = if (runtime.virtualClipboard.isNotBlank()) " · Clip: ${runtime.virtualClipboard.take(14)}" else ""
                 val statusText = when {
                     runtime.workerError != null -> "ERROR: ${runtime.workerError}"
                     runtime.workerStatus == WorkerStatus.PAUSED -> "Paused (Stopped)"
-                    else -> "${geo.country.code} (${geo.gmtLabel}) · ${geo.city} · ${vm.personaFirstName}$clipBadge · ${runtime.workerActivity}"
+                    else -> "IP:$vpnBadge · ${geo.country.code} (${geo.gmtLabel}) · ${vm.personaFirstName}$clipBadge · ${runtime.workerActivity}"
                 }
                 Text(
                     text = statusText,
@@ -1202,6 +1464,7 @@ private fun FrontDeviceStage(
     vm: VirtualDeviceEntity,
     runtime: RuntimeOsState,
     files: List<VirtualFileEntity>,
+    customApps: List<VirtualInstalledAppEntity>,
     storage: StorageBreakdown,
     accent: Color,
     syncAllEnabled: Boolean,
@@ -1234,6 +1497,7 @@ private fun FrontDeviceStage(
     onUpdateVm: (VirtualDeviceEntity) -> Unit,
     onClearCache: () -> Unit,
     onLaunchApp: (VirtualAppId) -> Unit,
+    onLaunchCustomApp: (VirtualInstalledAppEntity) -> Unit,
     onVirtualBack: () -> Boolean,
     onVirtualHome: () -> Unit,
     onToggleRecents: () -> Unit,
@@ -1252,8 +1516,12 @@ private fun FrontDeviceStage(
     onDeleteFile: (VirtualFileEntity) -> Unit,
     onInstallApp: (VirtualAppId) -> Unit,
     onUninstallApp: (VirtualAppId) -> Unit,
+    onInstallCustomApp: (String, String, String, String, String, Int, Int, String) -> Unit,
+    onUninstallCustomApp: (VirtualInstalledAppEntity) -> Unit,
+    onOpenUrlInBrowser: (String) -> Unit,
     onRunTerminalCommand: (String) -> Unit,
     onOpenCustomizer: () -> Unit,
+    onRebootSingle: () -> Unit,
     onShowMessage: (String) -> Unit
 ) {
     val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
@@ -1290,14 +1558,54 @@ private fun FrontDeviceStage(
             Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
                 VirtualWallpaperLayer(vm = vm)
 
-                if (runtime.openAppId == null) {
+                if (runtime.openCustomApp != null) {
+                    VirtualCustomAppContainer(
+                        app = runtime.openCustomApp,
+                        vm = vm,
+                        accent = accent,
+                        isDark = vm.forceDarkMode,
+                        onShowMessage = onShowMessage,
+                        onBackToHome = onVirtualHome,
+                        onOpenInChrome = { onOpenUrlInBrowser(runtime.openCustomApp.launchUrl) },
+                        isMultiInstance = true,
+                        syncEvents = syncEvents,
+                        syncAllEnabled = syncAllEnabled,
+                        syncInputMode = syncInputMode,
+                        activeFieldCategory = activeFieldCategory,
+                        activeFieldEffectiveUnique = activeFieldEffectiveUnique,
+                        webViewPool = webViewPool,
+                        onEmitSync = onEmitBrowserSync,
+                        onToggleSyncInputMode = onToggleSyncInputMode,
+                        onToggleActiveFieldUnique = onToggleActiveFieldUnique,
+                        onFieldEvent = onFieldEvent,
+                        onChoiceEvent = onChoiceEvent,
+                        onFormSubmit = onFormSubmit,
+                        onWebCopy = onWebCopy,
+                        onTriggerCopyAll = onTriggerCopyAll,
+                        onTriggerPasteAll = onTriggerPasteAll,
+                        onTriggerGrabOtp = onTriggerGrabOtp,
+                        onToggleDesktopMode = onToggleDesktopMode,
+                        onSavePassword = onSavePassword,
+                        onSelectCountry = onSelectCountry,
+                        onTriggerSmartFill = onTriggerSmartFill,
+                        onShufflePersona = onShufflePersona,
+                        onWebViewportMeasured = onWebViewportMeasured,
+                        onBrowserLoaded = onBrowserLoaded,
+                        onBrowserError = onBrowserError,
+                        onDisableVpn = {
+                            onUpdateVm(vm.copy(vpnEnabled = false, vpnExitIp = "", vpnStatusLabel = "Direct"))
+                        }
+                    )
+                } else if (runtime.openAppId == null) {
                     VirtualHomeScreen(
                         vm = vm,
                         installedApps = installedApps,
+                        customApps = customApps,
                         storageBreakdown = storage,
                         runtime = runtime,
                         accent = accent,
                         onLaunchApp = onLaunchApp,
+                        onLaunchCustomApp = onLaunchCustomApp,
                         onOpenDrawer = { onToggleAppDrawer(true) },
                         onOpenCustomizer = onOpenCustomizer
                     )
@@ -1306,6 +1614,7 @@ private fun FrontDeviceStage(
                         appId = runtime.openAppId,
                         vm = vm,
                         files = files,
+                        customApps = customApps,
                         storageBreakdown = storage,
                         runtime = runtime,
                         accent = accent,
@@ -1318,6 +1627,10 @@ private fun FrontDeviceStage(
                         onDeleteFile = onDeleteFile,
                         onInstallApp = onInstallApp,
                         onUninstallApp = onUninstallApp,
+                        onInstallCustomApp = onInstallCustomApp,
+                        onUninstallCustomApp = onUninstallCustomApp,
+                        onLaunchCustomApp = onLaunchCustomApp,
+                        onOpenUrlInBrowser = onOpenUrlInBrowser,
                         onLaunchApp = onLaunchApp,
                         onRunTerminalCommand = onRunTerminalCommand,
                         onOpenCustomizer = onOpenCustomizer,
@@ -1360,10 +1673,12 @@ private fun FrontDeviceStage(
                 ) {
                     VirtualAppDrawerOverlay(
                         apps = installedApps,
+                        customApps = customApps,
                         accent = accent,
                         isDark = vm.forceDarkMode,
                         iconShape = IconShapeOption.fromKey(vm.iconShapeKey),
                         onLaunchApp = onLaunchApp,
+                        onLaunchCustomApp = onLaunchCustomApp,
                         onClose = { onToggleAppDrawer(false) }
                     )
                 }
@@ -1377,7 +1692,7 @@ private fun FrontDeviceStage(
                         recentApps = runtime.recentApps,
                         accent = accent,
                         onSelectApp = onLaunchApp,
-                        onFloatApp = {},
+                        onFloatApp = null,
                         onCloseApp = onCloseRecentApp,
                         onClearAll = onClearAllRecents,
                         onDismiss = onToggleRecents
@@ -1401,7 +1716,7 @@ private fun FrontDeviceStage(
                         onBrightnessChange = { onUpdateVm(vm.copy(brightnessPercent = it)) },
                         onLockDevice = onLockDevice,
                         onOpenCustomizer = onOpenCustomizer,
-                        onReboot = {}
+                        onReboot = onRebootSingle
                     )
                 }
 
@@ -1448,8 +1763,9 @@ private fun MultiBackgroundWebViewRunner(
     // Only extract lightweight power/visibility keys so timer countdowns & telemetry never re-trigger WebView loops
     val powerStateSignature = runningVms.associate { vm ->
         val rt = runtimes[vm.id]
+        val resolvedTab = if (rt?.openCustomApp != null) "app_${rt.openCustomApp.id}" else (rt?.activeTabId ?: "tab_1")
         vm.id to Triple(
-            rt?.activeTabId ?: "tab_1",
+            resolvedTab,
             rt?.workerStatus == WorkerStatus.PAUSED,
             vm.id == frontVmId
         )
@@ -1469,7 +1785,8 @@ private fun MultiBackgroundWebViewRunner(
     val backgroundBrowserVms = runningVms.filter { vm ->
         if (vm.id == frontVmId) return@filter false
         val rt = runtimes[vm.id] ?: return@filter false
-        val isBrowser = rt.openAppId == VirtualAppId.BROWSER_CHROME ||
+        val isBrowser = rt.openCustomApp != null ||
+            rt.openAppId == VirtualAppId.BROWSER_CHROME ||
             rt.openAppId == VirtualAppId.BROWSER_SAMSUNG ||
             rt.openAppId == VirtualAppId.BROWSER_FIREFOX ||
             rt.openAppId == VirtualAppId.BROWSER_BRAVE
@@ -1510,8 +1827,17 @@ private fun MultiBackgroundWebViewRunner(
                 else buildBrowserClientHints(bgVm, ver, engine, desktopMode)
             }
             val latestHeaders = rememberUpdatedState(headers)
-            val tabs = rt.browserTabs.ifEmpty { listOf(BrowserTabState(url = rt.browserUrl)) }
-            val activeTab = tabs.find { it.tabId == rt.activeTabId } ?: tabs.first()
+            val customApp = rt.openCustomApp
+            val tabs = if (customApp != null) {
+                listOf(BrowserTabState(tabId = "app_${customApp.id}", title = customApp.appName, url = customApp.launchUrl))
+            } else {
+                rt.browserTabs.ifEmpty { listOf(BrowserTabState(url = rt.browserUrl)) }
+            }
+            val activeTab = if (customApp != null) {
+                tabs.first()
+            } else {
+                tabs.find { it.tabId == rt.activeTabId } ?: tabs.first()
+            }
 
             LaunchedEffect(bgVm.id, tabs) {
                 webViewPool.retainOnlyTabs(bgVm.id, tabs.map { it.tabId }.toSet())
@@ -1525,11 +1851,14 @@ private fun MultiBackgroundWebViewRunner(
                 }
             }
 
-            LaunchedEffect(bgVm, activeTab.tabId, engine, desktopMode) {
-                webViewPool.syncVmIdentityIfChanged(bgVm, activeTab.tabId, engine, desktopMode)
+            LaunchedEffect(bgVm, engine, desktopMode) {
+                webViewPool.syncAllTabsForVm(bgVm, engine, desktopMode)
             }
 
-            key(bgVm.id, activeTab.tabId, engine) {
+            var bgRecreateNonce by remember(bgVm.id, activeTab.tabId, engine) { mutableIntStateOf(0) }
+            var bgCrashCount by remember(bgVm.id, activeTab.tabId, engine) { mutableIntStateOf(0) }
+
+            key(bgVm.id, activeTab.tabId, engine, bgRecreateNonce) {
                 Box(modifier = bgSizeModifier.alpha(0f)) {
                     AndroidView(
                         modifier = Modifier.fillMaxSize(),
@@ -1551,7 +1880,15 @@ private fun MultiBackgroundWebViewRunner(
                                 onPageError = { err -> onBrowserError(bgVm.id, err) },
                                 onProgressChanged = {},
                                 onFieldEvent = { _, _, _, _, _ -> },
-                                onWebCopy = { copied -> onWebCopy(bgVm.id, copied) }
+                                onWebCopy = { copied -> onWebCopy(bgVm.id, copied) },
+                                onRenderProcessCrashed = {
+                                    if (bgCrashCount < 2) {
+                                        bgCrashCount++
+                                        bgRecreateNonce++
+                                    } else {
+                                        onBrowserError(bgVm.id, "Renderer paused to save memory")
+                                    }
+                                }
                             ).apply {
                                 visibility = android.view.View.INVISIBLE
                             }

@@ -33,6 +33,136 @@ enum class VirtualAndroidVersion(
     }
 }
 
+enum class GmsVersionPreset(
+    val key: String,
+    val versionName: String,
+    val versionCode: Long,
+    val releaseYear: String,
+    val label: String,
+    val playStoreVersion: String,
+    val supportedApiRange: String
+) {
+    GMS_26_06(
+        key = "GMS_26_06",
+        versionName = "26.06.34",
+        versionCode = 260634038L,
+        releaseYear = "2026 (Latest)",
+        label = "GMS 26.06 · 2026 Latest (Android 15–16)",
+        playStoreVersion = "49.4.21-31",
+        supportedApiRange = "Android 15–16"
+    ),
+    GMS_25_08(
+        key = "GMS_25_08",
+        versionName = "25.08.33",
+        versionCode = 250833038L,
+        releaseYear = "2025",
+        label = "GMS 25.08 · 2025 Release (Android 14–15)",
+        playStoreVersion = "45.1.12-31",
+        supportedApiRange = "Android 14–15"
+    ),
+    GMS_24_45(
+        key = "GMS_24_45",
+        versionName = "24.45.32",
+        versionCode = 244532038L,
+        releaseYear = "2024",
+        label = "GMS 24.45 · 2024 Release (Android 12–14)",
+        playStoreVersion = "43.6.20-29",
+        supportedApiRange = "Android 12–14"
+    ),
+    GMS_23_48(
+        key = "GMS_23_48",
+        versionName = "23.48.16",
+        versionCode = 234816037L,
+        releaseYear = "2023",
+        label = "GMS 23.48 · 2023 Release (Android 10–13)",
+        playStoreVersion = "38.9.18-29",
+        supportedApiRange = "Android 10–13"
+    ),
+    GMS_22_46(
+        key = "GMS_22_46",
+        versionName = "22.46.17",
+        versionCode = 224617029L,
+        releaseYear = "2022",
+        label = "GMS 22.46 · 2022 Release (Android 8–11)",
+        playStoreVersion = "33.5.14-21",
+        supportedApiRange = "Android 8–11"
+    ),
+    GMS_21_48(
+        key = "GMS_21_48",
+        versionName = "21.48.15",
+        versionCode = 214815021L,
+        releaseYear = "2021",
+        label = "GMS 21.48 · 2021 Release (Android 7–9)",
+        playStoreVersion = "28.4.12-21",
+        supportedApiRange = "Android 7–9"
+    ),
+    GMS_20_47(
+        key = "GMS_20_47",
+        versionName = "20.47.14",
+        versionCode = 204714019L,
+        releaseYear = "2020",
+        label = "GMS 20.47 · 2020 Release (Android 6–8)",
+        playStoreVersion = "23.1.19-16",
+        supportedApiRange = "Android 6–8"
+    ),
+    GMS_19_8(
+        key = "GMS_19_8",
+        versionName = "19.8.31",
+        versionCode = 19831019L,
+        releaseYear = "2019",
+        label = "GMS 19.8 · 2019 Legacy (Android 5–8)",
+        playStoreVersion = "18.3.13-all",
+        supportedApiRange = "Android 5–8"
+    ),
+    GMS_14_7(
+        key = "GMS_14_7",
+        versionName = "14.7.99",
+        versionCode = 14799019L,
+        releaseYear = "2018 (Classic)",
+        label = "GMS 14.7 · 2018 Classic (Android 5–7)",
+        playStoreVersion = "12.9.12-all",
+        supportedApiRange = "Android 5–7"
+    );
+
+    companion object {
+        fun fromVersionName(name: String): GmsVersionPreset =
+            entries.find { it.versionName == name } ?: GMS_25_08
+
+        fun recommendedForApi(apiLevel: Int): GmsVersionPreset = when {
+            apiLevel >= 36 -> GMS_26_06
+            apiLevel >= 34 -> GMS_25_08
+            apiLevel >= 31 -> GMS_24_45
+            apiLevel >= 29 -> GMS_23_48
+            apiLevel >= 25 -> GMS_21_48
+            apiLevel >= 23 -> GMS_20_47
+            else -> GMS_14_7
+        }
+    }
+}
+
+enum class PlayStoreVersionPreset(
+    val key: String,
+    val versionName: String,
+    val versionCode: Long,
+    val releaseYear: String,
+    val supportedApiRange: String
+) {
+    PS_49_4("PS_49_4", "49.4.21-31", 84942130L, "2026 (Latest)", "Android 13–16"),
+    PS_45_1("PS_45_1", "45.1.12-31", 84511230L, "2025", "Android 12–15"),
+    PS_43_6("PS_43_6", "43.6.20-29", 84362020L, "2024", "Android 10–14"),
+    PS_38_9("PS_38_9", "38.9.18-29", 83891820L, "2023", "Android 9–13"),
+    PS_33_5("PS_33_5", "33.5.14-21", 83351410L, "2022", "Android 8–12"),
+    PS_28_4("PS_28_4", "28.4.12-21", 82841210L, "2021", "Android 7–11"),
+    PS_23_1("PS_23_1", "23.1.19-16", 82311910L, "2020", "Android 6–10"),
+    PS_18_3("PS_18_3", "18.3.13-all", 81831300L, "2019", "Android 5–9"),
+    PS_12_9("PS_12_9", "12.9.12-all", 81291200L, "2018 (Classic)", "Android 5–8");
+
+    companion object {
+        fun fromVersionName(name: String): PlayStoreVersionPreset =
+            entries.find { it.versionName == name } ?: PS_45_1
+    }
+}
+
 data class DeviceBrandPreset(
     val brand: String,
     val osSkin: String,

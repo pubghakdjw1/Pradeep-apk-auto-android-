@@ -226,5 +226,60 @@ STEP 6 -> OTP / Verification Code ke Liye Bhi Same Process:
      dabane se session band nahi hoga — seedha wapas live session me
      aayenge. Terminal (`vsh`) me ab `date`, `location` aur timezone
      `getprop` keys bhi available hain.
+
+----------------------------------------------------------------------
+8. HAR DEVICE KA APNA ALAG VPN / UNIQUE IP ADDRESS SYSTEM
+----------------------------------------------------------------------
+- Multi-VM Session ke upar "VPN: X/Y" chip dabakar aap har running
+  device ko uska apna ALAG live IP address de sakte hain:
+  1) Auto-Fetch Unique IPs (Free & Built-in):
+     - Ek click me app live open-source HTTP/SOCKS5 proxy pools se
+       working proxies fetch aur verify karke har device ko uska alag
+       IP assign kar deta hai.
+     - "Sync Country, Timezone & GPS to Proxy" ON rakhne par jis desh
+       ka IP kisi device ko milega, uska Desh, Timezone aur Maps GPS
+       bhi usi IP se match ho jayega!
+  2) Orbot / Tor Multi-Circuit Mode:
+     - Agar aapke host phone par Orbot (Tor) ON hai, to "Orbot / Tor"
+       button har virtual device ko alag Tor SOCKS5 identity credentials
+       (`ds_vm_<id>`) deta hai taaki har device ko alag Tor exit IP mile.
+  3) Custom / Bulk Proxy Paste (HTTP / HTTPS / SOCKS5):
+     - Apni personal ya paid proxy list (`ip:port`, `ip:port:user:pass`,
+       ya `socks5://user:pass@host:port`) ek line per device paste karke
+       "Apply & Verify Custom List" dabaein.
+  4) Individual Lab Customizer ("VPN / IP" Tab):
+     - Kisi ek VM ki setting me jakar alag protocol, host, port, user/pass
+       aur "Test Live IP" button se latency + exit IP check karein.
+  5) Browser IP Pill & Terminal Check:
+     - Har browser toolbar ke upar "VPN: <IP>" pill aur "Check IP"
+       bookmark diya gaya hai — tap karke `ipwho.is` / `api.ipify.org`
+       par real exit IP verify karein. Terminal me `vpn` / `ip` likhein.
+  6) Free Proxy vs Private / Orbot Note:
+     - Free public proxies kabhi-kabhi offline ya mobile ISP dwara
+       blocked hote hain. Best speed aur 100% unique exit IP ke liye
+       "Custom Proxies" me apni private HTTP/SOCKS5 list dalein ya
+       host phone par Orbot (Tor `127.0.0.1:9050`) ON karein.
+
+----------------------------------------------------------------------
+9. VIRTUAL PLAY STORE, APP INSTALLER AUR GMS CORE (2020 - 2026)
+----------------------------------------------------------------------
+- Har Virtual Device me built-in "Play Store" aur "Google Services"
+  (GMS Core) shamil hain (Android 5 se Android 16 tak supported):
+  1) Popular Cloud Apps 1-Tap Install:
+     - Play Store ke "Apps" tab se Telegram, WhatsApp Web, Discord,
+       Instagram, X (Twitter), Reddit, Spotify, YouTube, Gmail,
+       Temp Mail aur custom web apps direct VM Home Screen aur App
+       Drawer me install karein (Multi-VM me Sync ON par sabhi devices
+       me ek saath install aur open honge).
+  2) Custom App (+ Custom App):
+     - Apni pasand ka koi bhi App Name, Package Name aur Launch URL
+       daal kar use sandboxed VM app icon ke roop me add karein.
+  3) Selectable GMS Versions (2020 - 2026) + GSF ID:
+     - Play Store -> "GMS Versions" tab, Virtual Settings ya Lab
+       Customizer ("OS" tab) me 2026 latest (25.08.33) se lekar 2020
+       (20.47.14) tak GMS Core chunein ya "Auto-Match" karein.
+     - Terminal (`vsh`) me `gms` command se GMS version, Play Store
+       version aur unique 16-hex GSF Android ID check karein.
 ======================================================================
+
 

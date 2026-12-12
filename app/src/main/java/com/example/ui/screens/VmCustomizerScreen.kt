@@ -38,7 +38,9 @@ import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Image
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
+import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
@@ -82,15 +84,18 @@ import com.example.data.db.VirtualDeviceEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.CpuProfile
 import com.example.model.DeviceBrandCatalog
+import com.example.model.GmsVersionPreset
 import com.example.model.IconShapeOption
 import com.example.model.IdentityCountry
 import com.example.model.NavStyleOption
+import com.example.model.PlayStoreVersionPreset
 import com.example.model.ResolutionPreset
 import com.example.model.SmoothnessMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
 import com.example.model.WallpaperOption
+import com.example.network.VmVpnProtocol
 import com.example.ui.virtualapps.buildUserAgent
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -108,12 +113,13 @@ fun VmCustomizerScreen(
     onBootVm: (Long) -> Unit,
     onBack: () -> Unit,
     onShufflePersona: () -> Unit = {},
-    onSelectCountry: (IdentityCountry) -> Unit = {}
+    onSelectCountry: (IdentityCountry) -> Unit = {},
+    onTestVmVpn: () -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
     var selectedTab by remember { mutableIntStateOf(0) }
-    val tabs = listOf("Storage", "Hardware", "OS", "Style", "Identity")
+    val tabs = listOf("Storage", "Hardware", "OS", "Style", "Identity", "VPN / IP")
     val accent = AccentPaletteOption.fromKey(vm.accentColorKey).color
 
     Scaffold(
@@ -230,6 +236,14 @@ fun VmCustomizerScreen(
                             onUpdateVm = onUpdateVm,
                             onShufflePersona = onShufflePersona,
                             onSelectCountry = onSelectCountry
+                        )
+                    }
+                    5 -> item {
+                        NetworkVpnCustomizerSection(
+                            vm = vm,
+                            accent = accent,
+                            onUpdateVm = onUpdateVm,
+                            onTestVmVpn = onTestVmVpn
                         )
                     }
                 }
@@ -669,6 +683,85 @@ private fun SoftwareCustomizerSection(
             }
         }
 
+        CustomizerCard(title = "Google Play Services (GMS Core) & Store") {
+            val activeGms = GmsVersionPreset.fromVersionName(vm.gmsVersionName)
+            ToggleRow(
+                title = "Enable Google Play Services (GMS Core)",
+                subtitle = if (vm.gmsEnabled) "GMS v${vm.gmsVersionName} · Play Store v${vm.playStoreVersion}" else "Disabled (AOSP / No GMS)",
+                checked = vm.gmsEnabled,
+                onCheckedChange = { onUpdateVm(vm.copy(gmsEnabled = it)) }
+            )
+
+            Text("GMS Core Release (2018 – 2026)", style = MaterialTheme.typography.titleMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                GmsVersionPreset.entries.forEach { preset ->
+                    FilterChip(
+                        selected = vm.gmsEnabled && vm.gmsVersionName == preset.versionName,
+                        onClick = {
+                            onUpdateVm(
+                                vm.copy(
+                                    gmsEnabled = true,
+                                    gmsVersionName = preset.versionName,
+                                    gmsVersionCode = preset.versionCode,
+                                    playStoreVersion = preset.playStoreVersion
+                                )
+                            )
+                        },
+                        label = { Text("${preset.versionName} (${preset.releaseYear.substringBefore(" ")})") }
+                    )
+                }
+            }
+
+            Text("Play Store Version (2018 – 2026)", style = MaterialTheme.typography.titleMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalArrangement = Arrangement.spacedBy(4.dp)
+            ) {
+                PlayStoreVersionPreset.entries.forEach { ps ->
+                    FilterChip(
+                        selected = vm.playStoreVersion == ps.versionName,
+                        onClick = { onUpdateVm(vm.copy(playStoreVersion = ps.versionName)) },
+                        label = { Text("${ps.releaseYear.substringBefore(" ")} · ${ps.versionName}") }
+                    )
+                }
+            }
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Row(
+                    modifier = Modifier.fillMaxWidth().padding(10.dp),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = "Best for ${activeGms.supportedApiRange} · Code ${vm.gmsVersionCode}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = accent
+                        )
+                        Text(
+                            text = "GSF Android ID: ${vm.gsfId}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                    OutlinedButton(
+                        onClick = { onUpdateVm(vm.copy(gsfId = VirtualIdentityCatalog.generateGsfIdHex())) }
+                    ) {
+                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                        Spacer(Modifier.width(4.dp))
+                        Text("New GSF ID")
+                    }
+                }
+            }
+        }
+
         CustomizerCard(title = "Browser Identity & Anti-Detection") {
             ToggleRow(
                 title = "Spoof Browser Fingerprint & User-Agent",
@@ -1094,6 +1187,191 @@ private fun IdentityCustomizerSection(
                         style = MaterialTheme.typography.bodySmall,
                         color = Color(0xFF34D399)
                     )
+                }
+            }
+        }
+    }
+}
+
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun NetworkVpnCustomizerSection(
+    vm: VirtualDeviceEntity,
+    accent: Color,
+    onUpdateVm: (VirtualDeviceEntity) -> Unit,
+    onTestVmVpn: () -> Unit
+) {
+    val activeProtocol = VmVpnProtocol.fromKey(vm.vpnProtocol)
+    Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
+        CustomizerCard(title = "Dedicated Per-Device VPN / Proxy IP") {
+            ToggleRow(
+                title = "Enable Isolated VPN / Proxy Tunnel",
+                subtitle = "Routes this VM's virtual browser traffic through its own dedicated IP endpoint",
+                checked = vm.vpnEnabled,
+                onCheckedChange = { enabled ->
+                    onUpdateVm(
+                        vm.copy(
+                            vpnEnabled = enabled,
+                            vpnStatusLabel = when {
+                                !enabled -> "Direct"
+                                vm.vpnHost.isNotBlank() -> "Pending Verify"
+                                else -> "Host IP Missing"
+                            }
+                        )
+                    )
+                }
+            )
+
+            Surface(
+                shape = RoundedCornerShape(12.dp),
+                color = MaterialTheme.colorScheme.surfaceVariant,
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier.padding(12.dp),
+                    verticalArrangement = Arrangement.spacedBy(4.dp)
+                ) {
+                    Row(
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Icon(
+                            imageVector = Icons.Default.Security,
+                            contentDescription = null,
+                            tint = if (vm.hasActiveVpnRoute) Color(0xFF34D399) else Color(0xFFFB7185),
+                            modifier = Modifier.size(18.dp)
+                        )
+                        Text(
+                            text = if (vm.vpnExitIp.isNotBlank()) {
+                                "Exit IP: ${vm.vpnExitIp} (${vm.vpnExitCountry.ifBlank { "Live" }})"
+                            } else {
+                                "Route Status: ${vm.vpnStatusLabel}"
+                            },
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.Bold,
+                            color = if (vm.hasActiveVpnRoute) Color(0xFF34D399) else Color(0xFFFB7185)
+                        )
+                    }
+                    if (vm.vpnLatencyMs > 0 || vm.hasActiveVpnRoute) {
+                        Text(
+                            text = "${activeProtocol.label} · ${vm.vpnHost}:${vm.vpnPort}" +
+                                if (vm.vpnLatencyMs > 0) " · ${vm.vpnLatencyMs}ms" else "",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    } else {
+                        Text(
+                            text = "Public free proxies are often ISP-blocked or slow. For a reliable unique IP on this VM, paste a private HTTP/HTTPS/SOCKS5 proxy (host:port:user:pass) or install Orbot (Tor) and tap Orbot Tor below.",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                        )
+                    }
+                }
+            }
+
+            Text("Tunnel Protocol", style = MaterialTheme.typography.titleMedium)
+            FlowRow(
+                horizontalArrangement = Arrangement.spacedBy(8.dp),
+                verticalArrangement = Arrangement.spacedBy(6.dp)
+            ) {
+                VmVpnProtocol.entries.forEach { proto ->
+                    FilterChip(
+                        selected = activeProtocol == proto,
+                        onClick = {
+                            val nextPort = if (vm.vpnPort <= 0 || vm.vpnPort == activeProtocol.defaultPort) {
+                                proto.defaultPort
+                            } else {
+                                vm.vpnPort
+                            }
+                            onUpdateVm(
+                                vm.copy(
+                                    vpnProtocol = proto.key,
+                                    vpnPort = nextPort
+                                )
+                            )
+                        },
+                        label = { Text(proto.label) },
+                        modifier = Modifier.testTag("customizer_vpn_proto_${proto.key.lowercase()}")
+                    )
+                }
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = vm.vpnHost,
+                    onValueChange = { onUpdateVm(vm.copy(vpnHost = it.trim())) },
+                    label = { Text("Proxy / VPN Host IP") },
+                    placeholder = { Text("127.0.0.1 or proxy host") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1.5f).testTag("customizer_vpn_host")
+                )
+                OutlinedTextField(
+                    value = if (vm.vpnPort > 0) vm.vpnPort.toString() else "",
+                    onValueChange = { raw ->
+                        val parsed = raw.filter { it.isDigit() }.take(5).toIntOrNull() ?: 0
+                        onUpdateVm(vm.copy(vpnPort = parsed.coerceIn(0, 65535)))
+                    },
+                    label = { Text("Port") },
+                    placeholder = { Text(activeProtocol.defaultPort.toString()) },
+                    singleLine = true,
+                    modifier = Modifier.weight(0.8f).testTag("customizer_vpn_port")
+                )
+            }
+
+            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                OutlinedTextField(
+                    value = vm.vpnUsername,
+                    onValueChange = { onUpdateVm(vm.copy(vpnUsername = it)) },
+                    label = { Text("Auth Username (Optional)") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+                OutlinedTextField(
+                    value = vm.vpnPassword,
+                    onValueChange = { onUpdateVm(vm.copy(vpnPassword = it)) },
+                    label = { Text("Auth Password") },
+                    singleLine = true,
+                    modifier = Modifier.weight(1f)
+                )
+            }
+
+            Row(
+                modifier = Modifier.fillMaxWidth(),
+                horizontalArrangement = Arrangement.spacedBy(10.dp)
+            ) {
+                OutlinedButton(
+                    onClick = {
+                        onUpdateVm(
+                            vm.copy(
+                                vpnEnabled = true,
+                                vpnProtocol = VmVpnProtocol.ORBOT_TOR.key,
+                                vpnHost = "127.0.0.1",
+                                vpnPort = 9050,
+                                vpnUsername = "ds_vm_${vm.id}",
+                                vpnPassword = "tor_${vm.id}",
+                                vpnExitIp = "",
+                                vpnStatusLabel = "Checking Orbot..."
+                            )
+                        )
+                        onTestVmVpn()
+                    },
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("customizer_orbot_preset_btn")
+                ) {
+                    Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Orbot Tor")
+                }
+                Button(
+                    onClick = onTestVmVpn,
+                    colors = ButtonDefaults.buttonColors(
+                        containerColor = accent,
+                        contentColor = Color(0xFF061018)
+                    ),
+                    modifier = Modifier.weight(1f).height(48.dp).testTag("customizer_test_vpn_btn")
+                ) {
+                    Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
+                    Spacer(Modifier.width(6.dp))
+                    Text("Test Live IP", fontWeight = FontWeight.Bold)
                 }
             }
         }

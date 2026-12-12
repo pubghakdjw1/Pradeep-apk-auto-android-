@@ -27,6 +27,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.unit.dp
 import com.example.data.db.VirtualDeviceEntity
+import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 
@@ -35,9 +36,12 @@ fun VirtualPackageManagerApp(
     vm: VirtualDeviceEntity,
     accent: Color,
     isDark: Boolean,
+    installedCustomApps: List<VirtualInstalledAppEntity> = emptyList(),
     onInstall: (VirtualAppId) -> Unit,
     onUninstall: (VirtualAppId) -> Unit,
-    onOpenApp: (VirtualAppId) -> Unit
+    onOpenApp: (VirtualAppId) -> Unit,
+    onLaunchCustomApp: (VirtualInstalledAppEntity) -> Unit = {},
+    onUninstallCustomApp: (VirtualInstalledAppEntity) -> Unit = {}
 ) {
     val installed = vm.installedPackages.toSet()
     val bg = if (isDark) Color(0xFF0A101D) else Color(0xFFF4F7FB)
@@ -53,13 +57,79 @@ fun VirtualPackageManagerApp(
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
         item {
-            Column {
+            Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                 Text("Virtual App Vault", style = MaterialTheme.typography.headlineSmall, color = textColor)
                 Text(
                     "Install or remove sandboxed virtual packages inside ${vm.name}",
                     style = MaterialTheme.typography.bodyMedium,
                     color = subColor
                 )
+                Button(
+                    onClick = { onOpenApp(VirtualAppId.PLAY_STORE) },
+                    colors = ButtonDefaults.buttonColors(containerColor = Color(0xFF34D399), contentColor = Color(0xFF04140B)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Text("Open Play Store & Install Apps / Pick GMS")
+                }
+            }
+        }
+
+        if (installedCustomApps.isNotEmpty()) {
+            item {
+                Text(
+                    text = "User-Installed VM Apps (${installedCustomApps.size})",
+                    style = MaterialTheme.typography.titleMedium,
+                    color = accent
+                )
+            }
+            items(installedCustomApps, key = { "custom_${it.id}" }) { app ->
+                Card(
+                    modifier = Modifier.fillMaxWidth(),
+                    colors = CardDefaults.cardColors(containerColor = cardBg),
+                    shape = RoundedCornerShape(14.dp)
+                ) {
+                    Column(
+                        modifier = Modifier.padding(14.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f)) {
+                                Text(app.appName, style = MaterialTheme.typography.titleMedium, color = textColor)
+                                Text(
+                                    "${app.category} · v${app.versionName} · ${app.storageMb} MB · ${app.packageName}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(8.dp),
+                                color = accent.copy(alpha = 0.16f)
+                            ) {
+                                Text(
+                                    text = "VM App",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = accent,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                )
+                            }
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            Button(
+                                onClick = { onLaunchCustomApp(app) },
+                                colors = ButtonDefaults.buttonColors(containerColor = accent, contentColor = Color(0xFF061018))
+                            ) {
+                                Text("Open")
+                            }
+                            OutlinedButton(onClick = { onUninstallCustomApp(app) }) {
+                                Text("Uninstall")
+                            }
+                        }
+                    }
+                }
             }
         }
 

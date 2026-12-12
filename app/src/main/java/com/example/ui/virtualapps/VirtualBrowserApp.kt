@@ -48,6 +48,7 @@ import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.VerifiedUser
+import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
 import androidx.compose.material3.FilterChip
@@ -144,7 +145,8 @@ fun VirtualBrowserApp(
     onShufflePersona: () -> Unit = {},
     onWebViewportMeasured: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> },
     onPageLoaded: (url: String, tabId: String, title: String?) -> Unit = { _, _, _ -> },
-    onPageError: (String?) -> Unit = {}
+    onPageError: (String?) -> Unit = {},
+    onDisableVpn: (() -> Unit)? = null
 ) {
     // Use shared pool in multi-VM or local pool in single-VM so tab switches never reload pages
     val localPool = remember(vm.id) { MultiWebViewPool() }
@@ -172,6 +174,11 @@ fun VirtualBrowserApp(
     var currentUrl by remember(vm.id, currentTab.tabId, engine) { mutableStateOf(currentTab.url) }
     var loadProgress by remember(vm.id, currentTab.tabId, engine) { mutableIntStateOf(100) }
     var webViewRef by remember(vm.id, currentTab.tabId, engine) { mutableStateOf<WebView?>(null) }
+    var pageErrorBanner by remember(vm.id, currentTab.tabId, engine) { mutableStateOf<String?>(null) }
+    var vpnTunnelError by remember(vm.id, currentTab.tabId, engine) { mutableStateOf<String?>(null) }
+    var dismissGoogleTip by remember(vm.id) { mutableStateOf(false) }
+    var webViewRecreateNonce by remember(vm.id, currentTab.tabId, engine) { mutableIntStateOf(0) }
+    var crashRecoveryCount by remember(vm.id, currentTab.tabId, engine) { mutableIntStateOf(0) }
 
     var showCountryDialog by remember { mutableStateOf(false) }
     var showCredentialsDialog by remember { mutableStateOf(false) }
@@ -197,8 +204,11 @@ fun VirtualBrowserApp(
         else buildBrowserClientHints(vm, androidVer, engine, desktopMode)
     }
 
-    LaunchedEffect(vm, currentTab.tabId, engine, desktopMode) {
-        activePool.syncVmIdentityIfChanged(vm, currentTab.tabId, engine, desktopMode)
+    LaunchedEffect(vm, engine, desktopMode) {
+        if (!vm.hasActiveVpnRoute && vpnTunnelError != null) {
+            vpnTunnelError = null
+        }
+        activePool.syncAllTabsForVm(vm, engine, desktopMode)
     }
 
     // Isolate cookies/storage when switching VMs in single-VM mode
@@ -223,10 +233,17 @@ fun VirtualBrowserApp(
         }
         addressInput = resolved
         currentUrl = resolved
+        pageErrorBanner = null
+        vpnTunnelError = null
         onPageError(null)
-        val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
-        wv?.settings?.userAgentString = customUserAgent
-        wv?.loadUrl(resolved, customHeaders)
+        val wv = activePool.getWebView(vm.id, currentTab.tabId)
+        if (wv == null) {
+            crashRecoveryCount = 0
+            webViewRecreateNonce++
+        } else {
+            wv.settings.userAgentString = customUserAgent
+            wv.loadUrl(resolved, customHeaders)
+        }
         if (emitSync && isMultiInstance && syncAllEnabled) {
             onEmitSync(MultiSyncCommand.NavigateUrl(vm.id, resolved, tabId = currentTab.tabId))
         }
@@ -561,8 +578,15 @@ fun VirtualBrowserApp(
 
                     IconButton(
                         onClick = {
-                            val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
-                            wv?.reload()
+                            val existingWv = activePool.getWebView(vm.id, currentTab.tabId)
+                            if (existingWv == null || crashRecoveryCount >= 2) {
+                                crashRecoveryCount = 0
+                                pageErrorBanner = null
+                                onPageError(null)
+                                webViewRecreateNonce++
+                            } else {
+                                existingWv.reload()
+                            }
                             if (isMultiInstance && syncAllEnabled) {
                                 onEmitSync(MultiSyncCommand.BrowserReload(vm.id, tabId = currentTab.tabId))
                             }
@@ -675,6 +699,38 @@ fun VirtualBrowserApp(
                         ) {
                             Icon(Icons.Default.Pin, contentDescription = "Grab OTP", tint = Color(0xFF22D3EE), modifier = Modifier.size(13.dp))
                             Text("Grab OTP", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = Color(0xFF22D3EE))
+                        }
+                    }
+
+                    // Per-VM VPN / Unique Exit IP Pill
+                    val vpnColor = if (vm.hasActiveVpnRoute) Color(0xFF34D399) else Color(0xFFFB7185)
+                    val vpnText = if (vm.hasActiveVpnRoute) {
+                        val ipPart = vm.vpnExitIp.ifBlank { "${vm.vpnHost}:${vm.vpnPort}" }
+                        val ccPart = vm.vpnExitCountry.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                        "VPN: $ipPart$ccPart"
+                    } else {
+                        "NO VPN · Direct IP"
+                    }
+                    Surface(
+                        onClick = { navigateTo("https://ipwho.is/") },
+                        shape = RoundedCornerShape(10.dp),
+                        color = vpnColor.copy(alpha = 0.16f),
+                        border = BorderStroke(1.dp, vpnColor),
+                        modifier = Modifier.testTag("browser_vpn_ip_pill")
+                    ) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(4.dp)
+                        ) {
+                            Icon(Icons.Default.VpnLock, contentDescription = "VM VPN IP", tint = vpnColor, modifier = Modifier.size(13.dp))
+                            Text(
+                                text = vpnText,
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = vpnColor,
+                                maxLines = 1
+                            )
                         }
                     }
 
@@ -852,6 +908,7 @@ fun VirtualBrowserApp(
                     }
 
                     listOf(
+                        "Check IP" to "https://ipwho.is/",
                         "Google Maps" to "https://www.google.com/maps/@${geo.latitude},${geo.longitude},13z?hl=${geo.jsLocaleTag}&gl=${currentCountry.code}",
                         "Time & TZ" to "https://time.is",
                         "10MinMail" to "https://10minutemail.com",
@@ -925,6 +982,138 @@ fun VirtualBrowserApp(
             )
         }
 
+        val isGoogleAccounts = currentUrl.contains("accounts.google.com", ignoreCase = true)
+        val isGmsBlocked = pageErrorBanner == "GMS_DEVICE_CHECK_BLOCKED"
+        val effectiveTunnelErr = vpnTunnelError ?: if (vm.hasActiveVpnRoute && pageErrorBanner == "HTTP 502") {
+            "${vm.vpnProtocol} ${vm.vpnHost}:${vm.vpnPort} unreachable"
+        } else null
+        if (isGmsBlocked || effectiveTunnelErr != null || (pageErrorBanner != null) || (isGoogleAccounts && !desktopMode && !dismissGoogleTip)) {
+            val bannerColor = if (isGmsBlocked || effectiveTunnelErr != null || pageErrorBanner != null) {
+                Color(0xFFF59E0B)
+            } else {
+                Color(0xFF38BDF8)
+            }
+            Surface(
+                color = bannerColor.copy(alpha = 0.14f),
+                border = BorderStroke(1.dp, bannerColor.copy(alpha = 0.55f)),
+                modifier = Modifier.fillMaxWidth().testTag("browser_helper_banner")
+            ) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 10.dp, vertical = 6.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Text(
+                        text = when {
+                            effectiveTunnelErr != null -> "Proxy Offline ($effectiveTunnelErr)"
+                            isGmsBlocked -> "Google Device Check needs Desktop Mode in WebView."
+                            pageErrorBanner != null -> pageErrorBanner!!
+                            else -> "Google Signup Tip: Switch to Desktop Mode if 'Continue' stalls."
+                        },
+                        style = MaterialTheme.typography.labelSmall,
+                        color = textColor,
+                        maxLines = 2,
+                        overflow = TextOverflow.Ellipsis,
+                        modifier = Modifier.weight(1f)
+                    )
+                    if (effectiveTunnelErr != null && vm.hasActiveVpnRoute && onDisableVpn != null) {
+                        Surface(
+                            onClick = {
+                                vpnTunnelError = null
+                                pageErrorBanner = null
+                                onPageError(null)
+                                onDisableVpn()
+                                onShowMessage("Switched ${vm.name} to Direct Internet — reloading")
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = bannerColor.copy(alpha = 0.25f),
+                            modifier = Modifier.testTag("browser_use_direct_btn")
+                        ) {
+                            Text(
+                                text = "Direct Internet",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = bannerColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    } else if (isGmsBlocked || isGoogleAccounts) {
+                        Surface(
+                            onClick = {
+                                pageErrorBanner = null
+                                onPageError(null)
+                                if (!desktopMode) {
+                                    onToggleDesktopMode()
+                                    onShowMessage("Switched to Desktop Mode — reloading page")
+                                } else {
+                                    val existingWv = activePool.getWebView(vm.id, currentTab.tabId)
+                                    if (existingWv == null || crashRecoveryCount >= 2) {
+                                        crashRecoveryCount = 0
+                                        webViewRecreateNonce++
+                                    } else {
+                                        existingWv.reload()
+                                    }
+                                }
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = bannerColor.copy(alpha = 0.25f),
+                            modifier = Modifier.testTag("browser_switch_desktop_btn")
+                        ) {
+                            Text(
+                                text = if (!desktopMode) "Desktop Mode" else "Reload",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = bannerColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    } else {
+                        Surface(
+                            onClick = {
+                                pageErrorBanner = null
+                                vpnTunnelError = null
+                                onPageError(null)
+                                val existingWv = activePool.getWebView(vm.id, currentTab.tabId)
+                                if (existingWv == null || crashRecoveryCount >= 2) {
+                                    crashRecoveryCount = 0
+                                    webViewRecreateNonce++
+                                } else {
+                                    existingWv.reload()
+                                }
+                            },
+                            shape = RoundedCornerShape(8.dp),
+                            color = bannerColor.copy(alpha = 0.25f)
+                        ) {
+                            Text(
+                                text = "Reload",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.Bold,
+                                color = bannerColor,
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                            )
+                        }
+                    }
+                    IconButton(
+                        onClick = {
+                            pageErrorBanner = null
+                            vpnTunnelError = null
+                            if (isGoogleAccounts && !desktopMode) dismissGoogleTip = true
+                        },
+                        modifier = Modifier.size(22.dp)
+                    ) {
+                        Icon(
+                            Icons.Default.Close,
+                            contentDescription = "Dismiss tip",
+                            tint = textColor.copy(alpha = 0.7f),
+                            modifier = Modifier.size(14.dp)
+                        )
+                    }
+                }
+            }
+        }
+
         Box(
             modifier = Modifier
                 .weight(1f)
@@ -940,7 +1129,7 @@ fun VirtualBrowserApp(
                     }
                 }
         ) {
-            key(vm.id, currentTab.tabId, engine) {
+            key(vm.id, currentTab.tabId, engine, webViewRecreateNonce) {
                 AndroidView(
                     modifier = Modifier.fillMaxSize(),
                     factory = { context ->
@@ -950,7 +1139,7 @@ fun VirtualBrowserApp(
                             tabId = currentTab.tabId,
                             engine = engine,
                             desktopMode = desktopMode,
-                            initialUrl = currentTab.url,
+                            initialUrl = currentUrl.ifBlank { currentTab.url },
                             isSyncSource = isMultiInstance,
                             allowAudio = true,
                             syncAllEnabled = syncAllEnabled,
@@ -958,14 +1147,32 @@ fun VirtualBrowserApp(
                             onPageLoaded = { url, title ->
                                 currentUrl = url
                                 addressInput = url
+                                pageErrorBanner = null
                                 onPageLoaded(url, currentTab.tabId, title)
                             },
-                            onPageError = onPageError,
+                            onPageError = { err ->
+                                pageErrorBanner = err
+                                onPageError(if (err == "GMS_DEVICE_CHECK_BLOCKED") null else err)
+                            },
                             onProgressChanged = { loadProgress = it },
                             onFieldEvent = onFieldEvent,
                             onWebCopy = onWebCopy,
                             onChoiceEvent = onChoiceEvent,
-                            onFormSubmit = onFormSubmit
+                            onFormSubmit = onFormSubmit,
+                            onRenderProcessCrashed = {
+                                webViewRef = null
+                                if (crashRecoveryCount < 2) {
+                                    crashRecoveryCount++
+                                    webViewRecreateNonce++
+                                    onShowMessage("Browser renderer recovered")
+                                } else {
+                                    pageErrorBanner = "Renderer paused to save memory — tap Reload"
+                                    onPageError(null)
+                                }
+                            },
+                            onTunnelError = { err ->
+                                vpnTunnelError = err
+                            }
                         )
                         wv.url?.takeIf { it.isNotBlank() }?.let { loaded ->
                             currentUrl = loaded
@@ -986,7 +1193,7 @@ fun VirtualBrowserApp(
             text = {
                 Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text(
-                        text = "Applies 100+ local names, addresses, phones, matching IANA Timezone, Date/Time & Google Maps GPS coordinates.",
+                        text = "1-Click Auto-Sync: Picks Country Names, Phone, Address, IANA Timezone, Date/Time, Maps GPS & fetches matching Unique Country VPN IP automatically.",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -1122,6 +1329,9 @@ internal fun buildFingerprintShimJs(
     val safeGpuRenderer = vm.gpuRenderer.replace("\"", "\\\"")
     val safeTz = geo.timeZoneId.replace("\"", "\\\"")
     val safeLocale = geo.jsLocaleTag.replace("\"", "\\\"")
+    val safeGmsVer = vm.gmsVersionName.replace("\"", "\\\"")
+    val safeStoreVer = vm.playStoreVersion.replace("\"", "\\\"")
+    val safeGsfId = vm.gsfId.replace("\"", "\\\"")
     val major = engine.majorVersion.substringBefore('.')
     val vmNoiseSeed = ((vm.id.coerceAtLeast(1L) * 37L) % 97L + 3L).toInt()
     val batteryLevelFrac = (vm.batteryLevel.coerceIn(5, 100) / 100.0)
@@ -1139,6 +1349,13 @@ internal fun buildFingerprintShimJs(
                 };
                 window.__dsVmStoragePrefix = "ds_vm_${vm.id}::";
                 window.__dsNoiseSeed = $vmNoiseSeed;
+                window.__dsGmsConfig = {
+                    enabled: ${vm.gmsEnabled},
+                    gmsVersionName: "$safeGmsVer",
+                    gmsVersionCode: ${vm.gmsVersionCode},
+                    playStoreVersion: "$safeStoreVer",
+                    gsfId: "$safeGsfId"
+                };
                 window.__dsGeoConfig = {
                     tz: "$safeTz",
                     offsetMin: ${geo.utcOffsetMinutes},
@@ -1166,6 +1383,7 @@ internal fun buildFingerprintShimJs(
                 def(navigator, 'languages', () => window.__dsGeoConfig.languages.slice());
                 const uaDataObj = {
                     brands: [
+                        { brand: "Not A(Brand", version: "99" },
                         { brand: "${engine.uaBrandName}", version: "$major" },
                         { brand: "Chromium", version: "131" }
                     ],
@@ -1225,7 +1443,11 @@ internal fun buildFingerprintShimJs(
                     const origKey = SP.key;
 
                     const getPrefix = () => window.__dsVmStoragePrefix || "ds_vm_1::";
-                    const pKey = (k) => getPrefix() + String(k);
+                    const pKey = (k) => {
+                        const ks = String(k);
+                        const pref = getPrefix();
+                        return ks.startsWith(pref) ? ks : (pref + ks);
+                    };
 
                     SP.getItem = function(k) {
                         const raw = origGet.call(this, pKey(k));
@@ -1277,7 +1499,7 @@ internal fun buildFingerprintShimJs(
                         HTMLCanvasElement.prototype.toDataURL = function() {
                             try {
                                 const ctx = this.getContext && this.getContext('2d');
-                                if (ctx && this.width > 0 && this.height > 0) {
+                                if (ctx && this.width > 0 && this.width <= 512 && this.height > 0 && this.height <= 512) {
                                     const px = ctx.getImageData(0, 0, 1, 1);
                                     const shift = ((window.__dsNoiseSeed || 5) % 2) === 0 ? 1 : -1;
                                     px.data[3] = Math.max(0, Math.min(255, px.data[3] + shift));
@@ -1302,18 +1524,35 @@ internal fun buildFingerprintShimJs(
                         };
                     }
 
-                    const origRTC = window.RTCPeerConnection || window.webkitRTCPeerConnection;
-                    if (origRTC) {
+                    const patchRtcCtor = (origRTC) => {
+                        if (!origRTC || origRTC.__dsWrapped) return origRTC;
+                        if (origRTC.prototype && origRTC.prototype.setConfiguration && !origRTC.prototype.setConfiguration.__dsWrapped) {
+                            const origSetCfg = origRTC.prototype.setConfiguration;
+                            const safeSetCfg = function(cfg) {
+                                const sc = Object.assign({}, cfg || {});
+                                sc.iceTransportPolicy = 'relay';
+                                sc.iceServers = [];
+                                return origSetCfg.call(this, sc);
+                            };
+                            safeSetCfg.__dsWrapped = true;
+                            origRTC.prototype.setConfiguration = safeSetCfg;
+                        }
                         const WrappedRTC = function(config, constraints) {
                             const safeCfg = Object.assign({}, config || {});
                             safeCfg.iceTransportPolicy = 'relay';
+                            safeCfg.iceServers = [];
                             const pc = new origRTC(safeCfg, constraints);
                             return pc;
                         };
                         WrappedRTC.prototype = origRTC.prototype;
-                        if (window.RTCPeerConnection) window.RTCPeerConnection = WrappedRTC;
-                        if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = WrappedRTC;
-                    }
+                        if (typeof origRTC.generateCertificate === 'function') {
+                            WrappedRTC.generateCertificate = origRTC.generateCertificate.bind(origRTC);
+                        }
+                        WrappedRTC.__dsWrapped = true;
+                        return WrappedRTC;
+                    };
+                    if (window.RTCPeerConnection) window.RTCPeerConnection = patchRtcCtor(window.RTCPeerConnection);
+                    if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = patchRtcCtor(window.webkitRTCPeerConnection);
                 }
 
                 if (!window.__dsGeoTimePatched) {
@@ -1353,10 +1592,14 @@ internal fun buildFingerprintShimJs(
                     if (OrigDTF) {
                         const PatchedDTF = function(locales, options) {
                             const cfg = window.__dsGeoConfig;
-                            const nextLoc = locales !== undefined ? locales : cfg.locale;
+                            const nextLoc = (locales !== undefined && locales !== '') ? locales : cfg.locale;
                             const nextOpts = Object.assign({}, options || {});
                             if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
-                            return new OrigDTF(nextLoc, nextOpts);
+                            try {
+                                return new OrigDTF(nextLoc, nextOpts);
+                            } catch(e) {
+                                return new OrigDTF('en-US', nextOpts);
+                            }
                         };
                         PatchedDTF.prototype = OrigDTF.prototype;
                         if (OrigDTF.supportedLocalesOf) {
@@ -1478,11 +1721,204 @@ internal fun buildFingerprintShimJs(
                             return proto.__dsOrigGetParameter.apply(this, arguments);
                         };
                     }
+                    const guardElementDraw = (fnName) => {
+                        const orig = proto[fnName];
+                        if (typeof orig === 'function' && !orig.__dsGlGuard) {
+                            const wrapped = function() {
+                                try {
+                                    if (typeof this.isContextLost === 'function' && this.isContextLost()) return;
+                                    const boundEbo = proto.__dsOrigGetParameter.call(this, 0x8895);
+                                    if (!boundEbo) return;
+                                } catch(e) {}
+                                return orig.apply(this, arguments);
+                            };
+                            wrapped.__dsGlGuard = true;
+                            proto[fnName] = wrapped;
+                        }
+                    };
+                    guardElementDraw('drawElements');
+                    guardElementDraw('drawElementsInstanced');
+                    guardElementDraw('drawRangeElements');
                     window.__dsGpuVendor = "$safeGpuVendor";
                     window.__dsGpuRenderer = "$safeGpuRenderer";
                 };
                 if (window.WebGLRenderingContext) patchWebGl(WebGLRenderingContext.prototype);
                 if (window.WebGL2RenderingContext) patchWebGl(WebGL2RenderingContext.prototype);
+            } catch(e) {}
+        })();
+        ${buildVpnNetworkBridgeJs(vm.hasActiveVpnRoute)}
+    """.trimIndent()
+}
+
+internal fun buildVpnNetworkBridgeJs(vpnActive: Boolean): String {
+    val activeFlag = if (vpnActive) "true" else "false"
+    return """
+        (function() {
+            try {
+                window.__dsVpnActive = $activeFlag;
+                window.__dsProxyCallbacks = window.__dsProxyCallbacks || {};
+                window.__dsProxyReqSeq = window.__dsProxyReqSeq || 0;
+
+                const decodeB64Bytes = function(b64) {
+                    if (!b64) return new Uint8Array(0);
+                    const bin = atob(b64);
+                    const arr = new Uint8Array(bin.length);
+                    for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
+                    return arr;
+                };
+
+                window.__dsResolveProxyHttp = function(reqId, payload) {
+                    const cb = window.__dsProxyCallbacks[reqId];
+                    if (!cb) return;
+                    delete window.__dsProxyCallbacks[reqId];
+                    try {
+                        const data = typeof payload === 'string' ? JSON.parse(payload) : payload;
+                        cb(data);
+                    } catch(e) {
+                        cb({ status: 502, statusText: 'Bridge Error', headers: {}, bodyBase64: '', error: String(e) });
+                    }
+                };
+
+                if (window.__dsVpnActive && navigator.serviceWorker && navigator.serviceWorker.getRegistrations) {
+                    try {
+                        navigator.serviceWorker.getRegistrations().then(function(regs) {
+                            regs.forEach(function(r) { try { r.unregister(); } catch(e) {} });
+                        });
+                    } catch(e) {}
+                }
+                if (!window.__dsSwGuardInstalled && navigator.serviceWorker && navigator.serviceWorker.register) {
+                    window.__dsSwGuardInstalled = true;
+                    const origReg = navigator.serviceWorker.register.bind(navigator.serviceWorker);
+                    navigator.serviceWorker.register = function() {
+                        if (window.__dsVpnActive) {
+                            return Promise.reject(new Error('ServiceWorker isolated while per-VM VPN tunnel is active'));
+                        }
+                        return origReg.apply(this, arguments);
+                    };
+                }
+
+                const bridgeAvailable = function() {
+                    return !!(window.__dsVpnActive && window.DroidSpaceBridge && typeof window.DroidSpaceBridge.proxyHttpAsync === 'function');
+                };
+
+                const toAbsUrl = function(rawUrl) {
+                    try { return new URL(String(rawUrl || ''), window.location.href).href; }
+                    catch(e) { return String(rawUrl || ''); }
+                };
+
+                if (!window.__dsFetchProxyInstalled && typeof window.fetch === 'function') {
+                    window.__dsFetchProxyInstalled = true;
+                    const origFetch = window.fetch.bind(window);
+                    window.fetch = function(input, init) {
+                        try {
+                            const reqUrl = toAbsUrl(typeof input === 'string' ? input : (input && input.url ? input.url : ''));
+                            const method = String((init && init.method) || (typeof input !== 'string' && input && input.method) || 'GET').toUpperCase();
+                            if (bridgeAvailable() && (reqUrl.startsWith('https://') || reqUrl.startsWith('http://')) && method !== 'GET' && method !== 'HEAD') {
+                                return new Promise(function(resolve, reject) {
+                                    const hdrs = {};
+                                    const rawHdrs = (init && init.headers) || (typeof input !== 'string' && input && input.headers);
+                                    if (rawHdrs) {
+                                        if (typeof rawHdrs.forEach === 'function') {
+                                            rawHdrs.forEach(function(v, k) { hdrs[k] = v; });
+                                        } else if (typeof rawHdrs === 'object') {
+                                            Object.keys(rawHdrs).forEach(function(k) { hdrs[k] = String(rawHdrs[k]); });
+                                        }
+                                    }
+                                    const bodyVal = (init && init.body !== undefined && init.body !== null) ? String(init.body) : '';
+                                    const reqId = 'dsf_' + (++window.__dsProxyReqSeq);
+                                    window.__dsProxyCallbacks[reqId] = function(res) {
+                                        if (!res || res.status === 0) {
+                                            reject(new TypeError((res && res.error) || 'Proxy fetch failed'));
+                                            return;
+                                        }
+                                        const bytes = decodeB64Bytes(res.bodyBase64 || '');
+                                        const rHeaders = new Headers();
+                                        if (res.headers && typeof res.headers === 'object') {
+                                            Object.keys(res.headers).forEach(function(hk) {
+                                                try { rHeaders.append(hk, String(res.headers[hk])); } catch(e) {}
+                                            });
+                                        }
+                                        resolve(new Response(bytes, {
+                                            status: res.status || 200,
+                                            statusText: res.statusText || 'OK',
+                                            headers: rHeaders
+                                        }));
+                                    };
+                                    window.DroidSpaceBridge.proxyHttpAsync(reqId, reqUrl, method, JSON.stringify(hdrs), bodyVal);
+                                });
+                            }
+                        } catch(e) {}
+                        return origFetch.apply(this, arguments);
+                    };
+                }
+
+                if (!window.__dsXhrProxyInstalled && window.XMLHttpRequest && XMLHttpRequest.prototype) {
+                    window.__dsXhrProxyInstalled = true;
+                    const XProto = XMLHttpRequest.prototype;
+                    const origOpen = XProto.open;
+                    const origSetHdr = XProto.setRequestHeader;
+                    const origSend = XProto.send;
+
+                    XProto.open = function(method, url, asyncFlag) {
+                        this.__dsMethod = String(method || 'GET').toUpperCase();
+                        this.__dsUrl = toAbsUrl(url);
+                        this.__dsHeaders = {};
+                        this.__dsAsync = asyncFlag !== false;
+                        return origOpen.apply(this, arguments);
+                    };
+                    XProto.setRequestHeader = function(k, v) {
+                        if (this.__dsHeaders) this.__dsHeaders[k] = String(v);
+                        return origSetHdr.apply(this, arguments);
+                    };
+                    XProto.send = function(body) {
+                        const self = this;
+                        const method = self.__dsMethod || 'GET';
+                        const url = self.__dsUrl || '';
+                        if (bridgeAvailable() && self.__dsAsync && (url.startsWith('https://') || url.startsWith('http://')) && method !== 'GET' && method !== 'HEAD') {
+                            const reqId = 'dsx_' + (++window.__dsProxyReqSeq);
+                            window.__dsProxyCallbacks[reqId] = function(res) {
+                                try {
+                                    const bytes = decodeB64Bytes((res && res.bodyBase64) || '');
+                                    const text = new TextDecoder('utf-8', { fatal: false }).decode(bytes);
+                                    const hdrMap = (res && res.headers) || {};
+                                    Object.defineProperty(self, 'readyState', { value: 4, configurable: true });
+                                    Object.defineProperty(self, 'status', { value: (res && res.status) || 502, configurable: true });
+                                    Object.defineProperty(self, 'statusText', { value: (res && res.statusText) || 'OK', configurable: true });
+                                    Object.defineProperty(self, 'responseURL', { value: url, configurable: true });
+                                    Object.defineProperty(self, 'responseText', { value: text, configurable: true });
+                                    Object.defineProperty(self, 'response', {
+                                        value: self.responseType === 'json' ? (function(){ try { return JSON.parse(text); } catch(e) { return null; } })() : text,
+                                        configurable: true
+                                    });
+                                    self.getResponseHeader = function(name) {
+                                        const key = String(name || '').toLowerCase();
+                                        return hdrMap[key] !== undefined ? String(hdrMap[key]) : null;
+                                    };
+                                    self.getAllResponseHeaders = function() {
+                                        return Object.keys(hdrMap).map(function(k) { return k + ': ' + hdrMap[k]; }).join('\r\n');
+                                    };
+                                    self.dispatchEvent(new Event('readystatechange'));
+                                    self.dispatchEvent(new ProgressEvent('load'));
+                                    self.dispatchEvent(new ProgressEvent('loadend'));
+                                } catch(err) {
+                                    try {
+                                        self.dispatchEvent(new ProgressEvent('error'));
+                                        self.dispatchEvent(new ProgressEvent('loadend'));
+                                    } catch(e2) {}
+                                }
+                            };
+                            window.DroidSpaceBridge.proxyHttpAsync(
+                                reqId,
+                                url,
+                                method,
+                                JSON.stringify(self.__dsHeaders || {}),
+                                body !== undefined && body !== null ? String(body) : ''
+                            );
+                            return;
+                        }
+                        return origSend.apply(this, arguments);
+                    };
+                }
             } catch(e) {}
         })();
     """.trimIndent()
