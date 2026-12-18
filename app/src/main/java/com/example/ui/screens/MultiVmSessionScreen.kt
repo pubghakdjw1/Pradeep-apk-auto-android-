@@ -133,8 +133,14 @@ import androidx.compose.material3.Switch
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.ui.platform.LocalContext
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.model.IdentityCountry
 import com.example.model.SyncDelayPreset
+import com.example.network.OpenSourceVpnProvider
+import com.example.network.SystemVpnPhase
+import com.example.network.SystemVpnStateHolder
+import com.example.network.VmProxyHealthService
+import com.example.ui.components.OpenSourceVpnControlPanel
 import com.example.viewmodel.BrowserTabState
 import kotlinx.coroutines.delay
 
@@ -174,6 +180,9 @@ fun MultiVmSessionScreen(
     onTestVmVpnIp: (Long) -> Unit,
     onToggleVmVpn: (Long) -> Unit,
     onDisableAllVpn: () -> Unit,
+    onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
+    onDisconnectOpenVpn: () -> Unit = {},
+    onVpnBookPasswordChange: (String) -> Unit = {},
     onCopyAllVault: () -> Unit,
     onSaveAllVaultToFiles: () -> Unit,
     onTriggerSmartAutoFill: (Long) -> Unit,
@@ -551,6 +560,7 @@ fun MultiVmSessionScreen(
                         label = { Text("Google Maps", style = MaterialTheme.typography.labelSmall) },
                         modifier = Modifier.testTag("master_maps_chip")
                     )
+                    AssistChip(onClick = { onBroadcastUrl("https://whoer.net/") }, label = { Text("Whoer.net", style = MaterialTheme.typography.labelSmall) }, modifier = Modifier.testTag("master_whoer_chip"))
                     AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_STORE) }, label = { Text("Play Store", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_SERVICES) }, label = { Text("GMS", style = MaterialTheme.typography.labelSmall) })
                     AssistChip(onClick = { onBroadcastUrl("https://10minutemail.com") }, label = { Text("10MinMail", style = MaterialTheme.typography.labelSmall) })
@@ -710,7 +720,10 @@ fun MultiVmSessionScreen(
                         onRunTerminalCommand = { onRunTerminalCommand(frontVm.id, it) },
                         onOpenCustomizer = { onOpenCustomizer(frontVm.id) },
                         onRebootSingle = { onRebootSingleVm(frontVm.id) },
-                        onShowMessage = onShowMessage
+                        onShowMessage = onShowMessage,
+                        onConnectOpenVpn = onConnectOpenVpn,
+                        onDisconnectOpenVpn = onDisconnectOpenVpn,
+                        onVpnBookPasswordChange = onVpnBookPasswordChange
                     )
                 }
             }
@@ -1050,7 +1063,9 @@ fun MultiVmSessionScreen(
     }
 
     if (showMasterVpnDialog) {
-        var syncCountryToVpn by remember { mutableStateOf(true) }
+        val sysVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
+        val frontCountryIso = frontVm?.let { IdentityCountry.fromNameOrCode(it.personaCountry).isoAlpha2 } ?: "AUTO"
+        var syncCountryToVpn by remember { mutableStateOf(!sysVpnState.strictCountryLock) }
         var showBulkInput by remember { mutableStateOf(false) }
         var bulkProxyText by remember { mutableStateOf("") }
         AlertDialog(
@@ -1083,13 +1098,23 @@ fun MultiVmSessionScreen(
                         }
                     }
 
+                    OpenSourceVpnControlPanel(
+                        accent = Color(0xFF22D3EE),
+                        isDark = true,
+                        compact = true,
+                        defaultCountryCode = frontCountryIso,
+                        onConnectOpenVpn = onConnectOpenVpn,
+                        onDisconnectOpenVpn = onDisconnectOpenVpn,
+                        onVpnBookPasswordChange = onVpnBookPasswordChange
+                    )
+
                     Surface(
                         shape = RoundedCornerShape(10.dp),
                         color = Color(0xFF1E293B),
                         modifier = Modifier.fillMaxWidth()
                     ) {
                         Text(
-                            text = "Note: Free public proxies can be offline or blocked by mobile ISPs. For reliable per-device exit IPs, paste private HTTP/SOCKS5 proxies ('Custom Proxies') or start the Orbot (Tor) app on host 127.0.0.1:9050.",
+                            text = "Strict Lock ON ensures every device (even 6+ profiles) only accepts exit IPs matching its assigned country — never mixing e.g. Indonesia IPs onto India VMs.",
                             style = MaterialTheme.typography.labelSmall,
                             color = Color(0xFFCBD5E1),
                             modifier = Modifier.padding(8.dp)
@@ -1102,15 +1127,43 @@ fun MultiVmSessionScreen(
                         verticalAlignment = Alignment.CenterVertically
                     ) {
                         Column(modifier = Modifier.weight(1f)) {
-                            Text("Sync Country, Timezone & GPS to Proxy", style = MaterialTheme.typography.labelLarge)
+                            Text("Strict Country Lock (Exact Country Only)", style = MaterialTheme.typography.labelLarge)
                             Text(
-                                "Auto-aligns each device's clock & location to its proxy country",
+                                "Rejects wrong-country exit IPs instead of mixing regions",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
                         Switch(
-                            checked = syncCountryToVpn,
+                            checked = sysVpnState.strictCountryLock,
+                            onCheckedChange = { locked ->
+                                SystemVpnStateHolder.setStrictCountryLock(locked)
+                                if (locked) syncCountryToVpn = false
+                            },
+                            modifier = Modifier.testTag("master_vpn_strict_lock_switch")
+                        )
+                    }
+
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Column(modifier = Modifier.weight(1f)) {
+                            Text("Sync Country, Timezone & GPS to Proxy", style = MaterialTheme.typography.labelLarge)
+                            Text(
+                                if (sysVpnState.strictCountryLock) {
+                                    "Turn off Strict Lock above if you want profile country to follow any available proxy"
+                                } else {
+                                    "Auto-aligns each device's clock & location to its proxy country"
+                                },
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant
+                            )
+                        }
+                        Switch(
+                            checked = syncCountryToVpn && !sysVpnState.strictCountryLock,
+                            enabled = !sysVpnState.strictCountryLock,
                             onCheckedChange = { syncCountryToVpn = it }
                         )
                     }
@@ -1194,16 +1247,23 @@ fun MultiVmSessionScreen(
                                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
                                     Column(modifier = Modifier.weight(1f)) {
+                                        val desiredCountry = IdentityCountry.fromNameOrCode(dev.personaCountry)
+                                        val exitIso = VmProxyHealthService.normalizeCountryIso(dev.vpnExitCountry)
+                                        val isCountryMismatch = dev.hasActiveVpnRoute &&
+                                            exitIso.length == 2 &&
+                                            exitIso != desiredCountry.isoAlpha2
                                         Text(
-                                            text = "#${idx + 1} ${dev.name}",
+                                            text = "#${idx + 1} ${dev.name} (${desiredCountry.code})",
                                             style = MaterialTheme.typography.labelMedium,
                                             fontWeight = FontWeight.Bold,
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
                                         val routeLine = when {
+                                            isCountryMismatch ->
+                                                "MISMATCH ${dev.vpnExitIp} ($exitIso ≠ ${desiredCountry.isoAlpha2}) · Tap Refresh"
                                             dev.hasActiveVpnRoute && dev.vpnExitIp.isNotBlank() ->
-                                                "${dev.vpnExitIp} (${dev.vpnExitCountry.ifBlank { "VPN" }}) · ${dev.vpnLatencyMs}ms"
+                                                "${dev.vpnExitIp} (${exitIso.ifBlank { "VPN" }}) · ${dev.vpnLatencyMs}ms"
                                             dev.hasActiveVpnRoute ->
                                                 "${dev.vpnProtocol}: ${dev.vpnHost}:${dev.vpnPort} (${dev.vpnStatusLabel})"
                                             else ->
@@ -1212,7 +1272,11 @@ fun MultiVmSessionScreen(
                                         Text(
                                             text = routeLine,
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = if (dev.hasActiveVpnRoute) Color(0xFF34D399) else Color(0xFFFB7185),
+                                            color = when {
+                                                isCountryMismatch -> Color(0xFFFBBF24)
+                                                dev.hasActiveVpnRoute -> Color(0xFF34D399)
+                                                else -> Color(0xFFFB7185)
+                                            },
                                             maxLines = 1,
                                             overflow = TextOverflow.Ellipsis
                                         )
@@ -1522,8 +1586,12 @@ private fun FrontDeviceStage(
     onRunTerminalCommand: (String) -> Unit,
     onOpenCustomizer: () -> Unit,
     onRebootSingle: () -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
+    onDisconnectOpenVpn: () -> Unit = {},
+    onVpnBookPasswordChange: (String) -> Unit = {}
 ) {
+    val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
     val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
     val installedApps = remember(vm.installedPackagesCsv) {
         vm.installedPackages.mapNotNull { VirtualAppId.fromPackage(it) }.map { VirtualAppCatalog.specFor(it) }
@@ -1662,7 +1730,10 @@ private fun FrontDeviceStage(
                         onShufflePersona = onShufflePersona,
                         onWebViewportMeasured = onWebViewportMeasured,
                         onBrowserLoaded = onBrowserLoaded,
-                        onBrowserError = onBrowserError
+                        onBrowserError = onBrowserError,
+                        onConnectOpenVpn = onConnectOpenVpn,
+                        onDisconnectOpenVpn = onDisconnectOpenVpn,
+                        onVpnBookPasswordChange = onVpnBookPasswordChange
                     )
                 }
 
@@ -1716,7 +1787,16 @@ private fun FrontDeviceStage(
                         onBrightnessChange = { onUpdateVm(vm.copy(brightnessPercent = it)) },
                         onLockDevice = onLockDevice,
                         onOpenCustomizer = onOpenCustomizer,
-                        onReboot = onRebootSingle
+                        onReboot = onRebootSingle,
+                        onToggleOpenVpn = {
+                            if (systemVpnState.phase == SystemVpnPhase.CONNECTED ||
+                                systemVpnState.phase == SystemVpnPhase.CONNECTING
+                            ) {
+                                onDisconnectOpenVpn()
+                            } else {
+                                onConnectOpenVpn(OpenSourceVpnProvider.AUTO_ALL, "AUTO", "")
+                            }
+                        }
                     )
                 }
 

@@ -70,6 +70,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.db.VirtualDeviceEntity
 import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.IdentityCountry
@@ -77,6 +78,7 @@ import com.example.model.PopularCloudAppPreset
 import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.SystemVpnStateHolder
 import java.net.URLDecoder
 import java.net.URLEncoder
 
@@ -182,6 +184,7 @@ fun VirtualPlayStoreApp(
     val playGreen = Color(0xFF01875F)
     val playEmerald = Color(0xFF34D399)
     val isServicesMode = initialTab == 2
+    val systemVpn by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
 
     fun navigatePlayStore(url: String) {
         currentPlayUrl = url
@@ -254,8 +257,13 @@ fun VirtualPlayStoreApp(
                                 shape = RoundedCornerShape(6.dp),
                                 color = Color.Transparent
                             ) {
+                                val vpnBadgeText = when {
+                                    vm.hasActiveVpnRoute -> " · VPN ${vm.vpnExitCountry.ifBlank { "ON" }}"
+                                    systemVpn.isConnected -> " · ${systemVpn.provider.shortLabel} (${systemVpn.countryCode.ifBlank { "Auto" }})"
+                                    else -> ""
+                                }
                                 Text(
-                                    text = "Play v${vm.playStoreVersion} · ${if (vm.gmsEnabled) "GMS ${vm.gmsVersionName}" else "GMS Off"}",
+                                    text = "Play v${vm.playStoreVersion} · ${if (vm.gmsEnabled) "GMS ${vm.gmsVersionName}" else "GMS Off"}$vpnBadgeText",
                                     style = MaterialTheme.typography.labelSmall,
                                     color = if (vm.gmsEnabled) playEmerald else Color(0xFFFB7185),
                                     maxLines = 1,

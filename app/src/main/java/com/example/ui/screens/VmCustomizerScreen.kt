@@ -95,7 +95,9 @@ import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
 import com.example.model.WallpaperOption
+import com.example.network.OpenSourceVpnProvider
 import com.example.network.VmVpnProtocol
+import com.example.ui.components.OpenSourceVpnControlPanel
 import com.example.ui.virtualapps.buildUserAgent
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -114,7 +116,10 @@ fun VmCustomizerScreen(
     onBack: () -> Unit,
     onShufflePersona: () -> Unit = {},
     onSelectCountry: (IdentityCountry) -> Unit = {},
-    onTestVmVpn: () -> Unit = {}
+    onTestVmVpn: () -> Unit = {},
+    onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
+    onDisconnectOpenVpn: () -> Unit = {},
+    onVpnBookPasswordChange: (String) -> Unit = {}
 ) {
     BackHandler(onBack = onBack)
 
@@ -243,7 +248,10 @@ fun VmCustomizerScreen(
                             vm = vm,
                             accent = accent,
                             onUpdateVm = onUpdateVm,
-                            onTestVmVpn = onTestVmVpn
+                            onTestVmVpn = onTestVmVpn,
+                            onConnectOpenVpn = onConnectOpenVpn,
+                            onDisconnectOpenVpn = onDisconnectOpenVpn,
+                            onVpnBookPasswordChange = onVpnBookPasswordChange
                         )
                     }
                 }
@@ -1199,11 +1207,26 @@ private fun NetworkVpnCustomizerSection(
     vm: VirtualDeviceEntity,
     accent: Color,
     onUpdateVm: (VirtualDeviceEntity) -> Unit,
-    onTestVmVpn: () -> Unit
+    onTestVmVpn: () -> Unit,
+    onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit,
+    onDisconnectOpenVpn: () -> Unit,
+    onVpnBookPasswordChange: (String) -> Unit
 ) {
     val activeProtocol = VmVpnProtocol.fromKey(vm.vpnProtocol)
+    val preferredCountry = IdentityCountry.fromNameOrCode(vm.personaCountry).code
     Column(verticalArrangement = Arrangement.spacedBy(16.dp)) {
-        CustomizerCard(title = "Dedicated Per-Device VPN / Proxy IP") {
+        CustomizerCard(title = "Open-Source VPN (WARP / VPN Gate / VPNBook)") {
+            OpenSourceVpnControlPanel(
+                accent = accent,
+                isDark = true,
+                compact = false,
+                defaultCountryCode = preferredCountry,
+                onConnectOpenVpn = onConnectOpenVpn,
+                onDisconnectOpenVpn = onDisconnectOpenVpn,
+                onVpnBookPasswordChange = onVpnBookPasswordChange
+            )
+        }
+        CustomizerCard(title = "Dedicated Per-Device Proxy IP (Optional Override)") {
             ToggleRow(
                 title = "Enable Isolated VPN / Proxy Tunnel",
                 subtitle = "Routes this VM's virtual browser traffic through its own dedicated IP endpoint",
@@ -1261,7 +1284,7 @@ private fun NetworkVpnCustomizerSection(
                         )
                     } else {
                         Text(
-                            text = "Public free proxies are often ISP-blocked or slow. For a reliable unique IP on this VM, paste a private HTTP/HTTPS/SOCKS5 proxy (host:port:user:pass) or install Orbot (Tor) and tap Orbot Tor below.",
+                            text = "Use the Open-Source VPN panel above (Cloudflare WARP, VPN Gate, VPNBook) for full encrypted tunneling with auto-country failover, or configure a per-VM private HTTP/HTTPS/SOCKS5 proxy / Orbot Tor below.",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )

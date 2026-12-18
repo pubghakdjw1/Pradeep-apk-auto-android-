@@ -921,4 +921,203 @@ object BrowserFormScripts {
             })();
         """.trimIndent()
     }
+
+    fun buildAutoAcceptCookiesJs(): String = """
+        (function() {
+            try {
+                const curHref = String(window.location && window.location.href ? window.location.href : '');
+                if (!curHref || curHref === 'about:blank') return;
+                if (window.__dsCookieAcceptedUrl === curHref) return;
+
+                if (window.__dsCookieNavUrl !== curHref) {
+                    window.__dsCookieNavUrl = curHref;
+                    window.__dsCookieAutoAttempts = 0;
+                    window.__dsCookieWatchUntil = Date.now() + 14000;
+                }
+
+                const CMP_SELECTORS = [
+                    '#onetrust-accept-btn-handler',
+                    '#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll',
+                    '#CybotCookiebotDialogBodyButtonAccept',
+                    '#CybotCookiebotDialogBodyLevelButtonAccept',
+                    '#didomi-notice-agree-button',
+                    '.qc-cmp2-summary-buttons button[mode="primary"]',
+                    '.qc-cmp2-footer button[mode="primary"]',
+                    '.fc-cta-consent',
+                    '.fc-button.fc-cta-consent',
+                    'button[data-testid="uc-accept-all-button"]',
+                    '[data-testid="uc-accept-all-button"]',
+                    '#truste-consent-button',
+                    '.truste_popframe a.call',
+                    '.cky-btn-accept',
+                    '[data-cky-tag="accept-button"]',
+                    '.cmplz-accept',
+                    '.iubenda-cs-accept-btn',
+                    '#BorlabsCookieBoxBtnAll',
+                    '._brlbs-btn-accept-all',
+                    '.cm-btn-accept-all',
+                    '[data-tid="banner-accept"]',
+                    '#cn-accept-cookie',
+                    '#wt-cli-accept-all-btn',
+                    '#accept-recommended-btn-handler',
+                    '#cookieChoiceDismiss',
+                    '.osano-cm-accept-all',
+                    '.cc-accept-all',
+                    '.cc-btn.cc-allow',
+                    '[data-cookiebanner="accept_button"]',
+                    '[data-testid="cookie-policy-manage-dialog-accept-button"]',
+                    '[data-testid="cookie-policy-banner-accept"]',
+                    'form[action*="consent.google.com"] button[type="submit"]:last-of-type',
+                    'form[action*="consent.youtube.com"] button[type="submit"]:last-of-type'
+                ];
+
+                const BLOCKED_WORDS = /\b(reject|decline|deny|disagree|refuse|manage|settings|customize|customise|options|preferences|necessary only|essential only|only essential|only necessary|more options|learn more|privacy policy|cookie policy|sign in|log in|login|register|create account|forgot)\b/i;
+                const ACCEPT_EXACT = /^(accept all|accept all cookies|allow all|allow all cookies|agree all|agree to all|i agree|agree & continue|agree and continue|accept & continue|accept and continue|accept & close|accept cookies|allow cookies|yes, i agree|accept|agree|got it|ok, got it|okay, got it|i accept|accept & proceed|agree & proceed|enable all|allow everything|tout accepter|accepter tout|alle akzeptieren|alles akzeptieren|aceptar todo|aceptar todas|accetta tutto|aceitar tudo|स्वीकार करें|सभी स्वीकार करें)$/i;
+                const CONTAINER_GUARD = /(cookie|consent|gdpr|privacy|tracking|onetrust|cookiebot|didomi|quantcast|usercentrics|complianz|iubenda|borlabs|osano|trustarc|fc-consent)/i;
+
+                const isVisible = (el) => {
+                    if (!el || !el.getBoundingClientRect) return false;
+                    try {
+                        const style = window.getComputedStyle(el);
+                        if (!style || style.display === 'none' || style.visibility === 'hidden' || parseFloat(style.opacity || '1') <= 0.02) return false;
+                        if (el.disabled || el.getAttribute('aria-disabled') === 'true') return false;
+                        const r = el.getBoundingClientRect();
+                        return r.width >= 16 && r.height >= 14;
+                    } catch(e) {
+                        return false;
+                    }
+                };
+
+                const triggerClick = (el) => {
+                    if (!el || el.__dsCookieClicked) return false;
+                    el.__dsCookieClicked = true;
+                    try {
+                        el.dispatchEvent(new MouseEvent('mousedown', { bubbles: true, cancelable: true, view: window }));
+                        el.dispatchEvent(new MouseEvent('mouseup', { bubbles: true, cancelable: true, view: window }));
+                    } catch(e) {}
+                    try { el.click(); } catch(e) {}
+                    window.__dsCookieAcceptedUrl = curHref;
+                    return true;
+                };
+
+                const collectRoots = (rootDoc) => {
+                    const roots = [];
+                    if (!rootDoc) return roots;
+                    roots.push(rootDoc);
+                    try {
+                        const all = rootDoc.querySelectorAll('*');
+                        for (let i = 0; i < all.length && roots.length < 24; i++) {
+                            if (all[i].shadowRoot) roots.push(all[i].shadowRoot);
+                        }
+                    } catch(e) {}
+                    return roots;
+                };
+
+                const scanRoot = (root) => {
+                    for (let i = 0; i < CMP_SELECTORS.length; i++) {
+                        try {
+                            const cand = root.querySelector(CMP_SELECTORS[i]);
+                            if (cand && isVisible(cand)) {
+                                if (triggerClick(cand)) return true;
+                            }
+                        } catch(e) {}
+                    }
+
+                    // Strict attribute match on buttons inside page
+                    try {
+                        const explicitBtns = root.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a[role="button"], a[id*="cookie" i], a[class*="cookie" i]');
+                        for (const btn of explicitBtns) {
+                            if (!isVisible(btn)) continue;
+                            const meta = [
+                                btn.id || '',
+                                btn.getAttribute && btn.getAttribute('data-testid') || '',
+                                btn.getAttribute && btn.getAttribute('aria-label') || '',
+                                typeof btn.className === 'string' ? btn.className : ''
+                            ].join(' ').toLowerCase();
+                            const text = (btn.innerText || btn.textContent || btn.value || '').replace(/\s+/g, ' ').trim();
+                            if (BLOCKED_WORDS.test(meta) || BLOCKED_WORDS.test(text)) continue;
+                            if (/accept[_-]?all|allow[_-]?all|cookie[_-]?accept|agree[_-]?all/i.test(meta) && text.length <= 42) {
+                                if (triggerClick(btn)) return true;
+                            }
+                        }
+                    } catch(e) {}
+
+                    // Container-scoped heuristic fallback (only inside genuine cookie/consent banners/dialogs)
+                    try {
+                        const containers = root.querySelectorAll(
+                            '[role="dialog"], [aria-modal="true"], [id*="cookie" i], [class*="cookie" i], [id*="consent" i], [class*="consent" i], [id*="gdpr" i], [class*="gdpr" i], [class*="privacy" i], [class*="cmp" i]'
+                        );
+                        for (const box of containers) {
+                            if (!box || box.tagName === 'BODY' || box.tagName === 'HTML' || !isVisible(box)) continue;
+                            const boxMeta = [
+                                box.id || '',
+                                typeof box.className === 'string' ? box.className : '',
+                                box.getAttribute && box.getAttribute('aria-label') || ''
+                            ].join(' ');
+                            const boxText = (box.innerText || box.textContent || '').slice(0, 800);
+                            if (!CONTAINER_GUARD.test(boxMeta) && !CONTAINER_GUARD.test(boxText)) continue;
+                            const btns = box.querySelectorAll('button, [role="button"], input[type="button"], input[type="submit"], a');
+                            for (const btn of btns) {
+                                if (!isVisible(btn)) continue;
+                                const rawLabel = (btn.innerText || btn.textContent || btn.value || (btn.getAttribute && btn.getAttribute('aria-label')) || '').replace(/\s+/g, ' ').trim();
+                                if (!rawLabel || rawLabel.length > 40) continue;
+                                if (BLOCKED_WORDS.test(rawLabel)) continue;
+                                if (ACCEPT_EXACT.test(rawLabel)) {
+                                    if (triggerClick(btn)) return true;
+                                }
+                            }
+                        }
+                    } catch(e) {}
+
+                    return false;
+                };
+
+                const runSweep = () => {
+                    if (window.__dsCookieAcceptedUrl === curHref) return true;
+                    if (Date.now() > (window.__dsCookieWatchUntil || 0)) return true;
+                    window.__dsCookieAutoAttempts = (window.__dsCookieAutoAttempts || 0) + 1;
+                    const roots = collectRoots(document);
+                    for (const r of roots) {
+                        if (scanRoot(r)) return true;
+                    }
+                    try {
+                        const frames = document.querySelectorAll('iframe');
+                        for (let i = 0; i < frames.length && i < 6; i++) {
+                            try {
+                                const fDoc = frames[i].contentDocument;
+                                if (fDoc) {
+                                    const fRoots = collectRoots(fDoc);
+                                    for (const fr of fRoots) {
+                                        if (scanRoot(fr)) return true;
+                                    }
+                                }
+                            } catch(crossOriginErr) {}
+                        }
+                    } catch(e) {}
+                    return false;
+                };
+
+                if (!runSweep()) {
+                    [350, 950, 2100].forEach(function(ms) {
+                        setTimeout(runSweep, ms);
+                    });
+                    if (!window.__dsCookieObserverInstalled && typeof MutationObserver === 'function') {
+                        window.__dsCookieObserverInstalled = true;
+                        let debounce = null;
+                        const obs = new MutationObserver(function() {
+                            const liveHref = String(window.location && window.location.href ? window.location.href : '');
+                            if (window.__dsCookieAcceptedUrl === liveHref) return;
+                            if (Date.now() > (window.__dsCookieWatchUntil || 0)) return;
+                            clearTimeout(debounce);
+                            debounce = setTimeout(runSweep, 220);
+                        });
+                        const rootTarget = document.documentElement || document.body;
+                        if (rootTarget) {
+                            obs.observe(rootTarget, { childList: true, subtree: true });
+                        }
+                    }
+                }
+            } catch(e) {}
+        })();
+    """.trimIndent()
 }

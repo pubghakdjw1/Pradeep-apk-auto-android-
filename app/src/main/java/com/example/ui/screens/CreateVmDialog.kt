@@ -39,6 +39,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import com.example.model.DeviceBrandCatalog
+import com.example.model.IdentityCountry
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VmPresetTemplate
 import kotlin.math.roundToInt
@@ -59,7 +60,8 @@ fun CreateVmDialog(
         osSkin: String,
         soc: String,
         gpuVendor: String,
-        gpuRenderer: String
+        gpuRenderer: String,
+        country: IdentityCountry
     ) -> Unit
 ) {
     var selectedTemplate by remember { mutableStateOf(VmPresetTemplate.BALANCED_DAILY) }
@@ -74,6 +76,7 @@ fun CreateVmDialog(
     var storageGb by remember { mutableIntStateOf(selectedTemplate.storageGb) }
     var ramGb by remember { mutableIntStateOf(selectedTemplate.ramGb) }
     var androidApi by remember { mutableIntStateOf(selectedTemplate.androidApi) }
+    var selectedCountry by remember { mutableStateOf(IdentityCountry.INDIA) }
 
     fun randomizeFields() {
         val brand = DeviceBrandCatalog.brands.random()
@@ -89,6 +92,7 @@ fun CreateVmDialog(
         androidApi = ver.apiLevel
         storageGb = listOf(16, 32, 64, 128, 256).random()
         ramGb = listOf(2, 4, 6, 8, 12, 16).random()
+        selectedCountry = IdentityCountry.entries.random()
         customName = "$modelName (${ver.label})"
     }
 
@@ -232,6 +236,26 @@ fun CreateVmDialog(
                     }
                 }
 
+                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    Text(
+                        "Country, Timezone & VPN Region (${selectedCountry.code} · ${selectedCountry.defaultTimeZoneId})",
+                        style = MaterialTheme.typography.titleMedium
+                    )
+                    FlowRow(
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        verticalArrangement = Arrangement.spacedBy(4.dp)
+                    ) {
+                        IdentityCountry.entries.forEach { country ->
+                            FilterChip(
+                                selected = selectedCountry == country,
+                                onClick = { selectedCountry = country },
+                                label = { Text("${country.code} · ${country.displayName}", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("create_vm_country_${country.code.lowercase()}")
+                            )
+                        }
+                    }
+                }
+
                 Text("Quick Base Profile", style = MaterialTheme.typography.labelLarge)
                 Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     VmPresetTemplate.entries.forEach { template ->
@@ -292,7 +316,8 @@ fun CreateVmDialog(
                         selectedOsSkin,
                         selectedSoc,
                         selectedGpuVendor,
-                        selectedGpuRenderer
+                        selectedGpuRenderer,
+                        selectedCountry
                     )
                 },
                 modifier = Modifier.testTag("confirm_create_vm_button")

@@ -86,6 +86,7 @@ import com.example.R
 import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.model.AccentPaletteOption
+import com.example.model.IdentityCountry
 import com.example.model.SmoothnessMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VmPresetTemplate
@@ -97,12 +98,12 @@ fun HypervisorHomeScreen(
     uiState: DroidSpaceUiState,
     calculateStorage: (VirtualDeviceEntity) -> StorageBreakdown,
     onBootVm: (Long) -> Unit,
-    onQuickLaunchMulti: (Int) -> Unit,
+    onQuickLaunchMulti: (Int, IdentityCountry?) -> Unit,
     onBootMultiVms: (List<Long>) -> Unit,
     onCustomizeVm: (Long) -> Unit,
     onCloneVm: (VirtualDeviceEntity) -> Unit,
     onDeleteVm: (VirtualDeviceEntity) -> Unit,
-    onCreateVm: (VmPresetTemplate, String, Int, Int, Int, String, String, String, String, String, String, String) -> Unit,
+    onCreateVm: (VmPresetTemplate, String, Int, Int, Int, String, String, String, String, String, String, String, IdentityCountry) -> Unit,
     onCreateRandomVm: () -> Unit,
     onToggleHostDark: (Boolean) -> Unit,
     onToggleFastBoot: (Boolean) -> Unit,
@@ -225,9 +226,9 @@ fun HypervisorHomeScreen(
     if (showCreateSheet) {
         CreateVmDialog(
             onDismiss = { showCreateSheet = false },
-            onCreate = { template, name, storageGb, ramGb, api, brand, model, modelCode, skin, soc, gpuVendor, gpuRenderer ->
+            onCreate = { template, name, storageGb, ramGb, api, brand, model, modelCode, skin, soc, gpuVendor, gpuRenderer, country ->
                 showCreateSheet = false
-                onCreateVm(template, name, storageGb, ramGb, api, brand, model, modelCode, skin, soc, gpuVendor, gpuRenderer)
+                onCreateVm(template, name, storageGb, ramGb, api, brand, model, modelCode, skin, soc, gpuVendor, gpuRenderer, country)
             }
         )
     }
@@ -384,10 +385,11 @@ fun HypervisorHomeScreen(
 @Composable
 private fun MultiDeviceSyncCard(
     deviceCount: Int,
-    onLaunchCount: (Int) -> Unit,
+    onLaunchCount: (Int, IdentityCountry?) -> Unit,
     onOpenPicker: () -> Unit
 ) {
     var selectedCount by remember { mutableIntStateOf(6) }
+    var selectedCountry by remember { mutableStateOf<IdentityCountry?>(null) }
     val presets = remember { listOf(2, 4, 6, 8, 10, 12, 16) }
 
     Card(
@@ -516,12 +518,56 @@ private fun MultiDeviceSyncCard(
                 }
             }
 
+            // Target Region / Country Lock selector for all launched devices
+            Row(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState()),
+                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                verticalAlignment = Alignment.CenterVertically
+            ) {
+                val keepSelected = selectedCountry == null
+                Surface(
+                    onClick = { selectedCountry = null },
+                    shape = RoundedCornerShape(10.dp),
+                    color = if (keepSelected) MaterialTheme.colorScheme.secondary else MaterialTheme.colorScheme.surfaceVariant,
+                    border = if (keepSelected) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                    modifier = Modifier.testTag("multi_country_keep")
+                ) {
+                    Text(
+                        text = "Keep VM Country",
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (keepSelected) MaterialTheme.colorScheme.onSecondary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                    )
+                }
+                IdentityCountry.entries.forEach { country ->
+                    val active = selectedCountry == country
+                    Surface(
+                        onClick = { selectedCountry = country },
+                        shape = RoundedCornerShape(10.dp),
+                        color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
+                        border = if (active) null else BorderStroke(1.dp, MaterialTheme.colorScheme.outline.copy(alpha = 0.35f)),
+                        modifier = Modifier.testTag("multi_country_${country.code.lowercase()}")
+                    ) {
+                        Text(
+                            text = "${country.code} · ${country.displayName}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp)
+                        )
+                    }
+                }
+            }
+
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(8.dp)
             ) {
                 Button(
-                    onClick = { onLaunchCount(selectedCount) },
+                    onClick = { onLaunchCount(selectedCount, selectedCountry) },
                     modifier = Modifier
                         .weight(1.35f)
                         .height(48.dp)
@@ -529,7 +575,11 @@ private fun MultiDeviceSyncCard(
                 ) {
                     Icon(Icons.Default.ViewQuilt, contentDescription = null, modifier = Modifier.size(18.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("Run $selectedCount Devices", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                    Text(
+                        text = if (selectedCountry != null) "Run $selectedCount (${selectedCountry!!.code})" else "Run $selectedCount Devices",
+                        style = MaterialTheme.typography.labelLarge,
+                        fontWeight = FontWeight.Bold
+                    )
                 }
                 OutlinedButton(
                     onClick = onOpenPicker,

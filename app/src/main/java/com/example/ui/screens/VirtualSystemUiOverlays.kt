@@ -25,6 +25,7 @@ import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.SignalCellularAlt
 import androidx.compose.material.icons.filled.Tune
+import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.Button
@@ -51,9 +52,11 @@ import androidx.compose.ui.graphics.vector.ImageVector
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.StorageBreakdown
 import com.example.data.db.VirtualDeviceEntity
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.SystemVpnStateHolder
 import com.example.viewmodel.RuntimeOsState
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -204,8 +207,10 @@ fun VirtualQuickSettingsOverlay(
     onBrightnessChange: (Int) -> Unit,
     onLockDevice: () -> Unit,
     onOpenCustomizer: () -> Unit,
-    onReboot: () -> Unit
+    onReboot: () -> Unit,
+    onToggleOpenVpn: () -> Unit = {}
 ) {
+    val systemVpn by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
     Box(
         modifier = Modifier
             .fillMaxSize()
@@ -283,6 +288,18 @@ fun VirtualQuickSettingsOverlay(
                 }
 
                 Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    QuickTile(
+                        icon = Icons.Default.VpnLock,
+                        label = when {
+                            systemVpn.isConnected -> systemVpn.countryCode.ifBlank { "VPN On" }
+                            systemVpn.isConnecting -> "Sync..."
+                            else -> "Open VPN"
+                        },
+                        active = systemVpn.isConnected || systemVpn.isConnecting,
+                        accent = if (systemVpn.isConnected) Color(0xFF34D399) else accent,
+                        modifier = Modifier.weight(1f),
+                        onClick = onToggleOpenVpn
+                    )
                     QuickTile(
                         icon = Icons.Default.Lock,
                         label = "Lock",

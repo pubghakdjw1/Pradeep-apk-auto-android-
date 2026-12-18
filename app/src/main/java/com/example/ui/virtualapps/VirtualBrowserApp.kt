@@ -82,6 +82,7 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.example.data.db.VirtualDeviceEntity
 import com.example.model.FormFieldCategory
 import com.example.model.IdentityCountry
@@ -91,6 +92,9 @@ import com.example.model.SyncInputMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.SystemVpnPhase
+import com.example.network.SystemVpnStateHolder
+import com.example.network.VmProxyHealthService
 import com.example.viewmodel.BrowserTabState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -702,14 +706,41 @@ fun VirtualBrowserApp(
                         }
                     }
 
-                    // Per-VM VPN / Unique Exit IP Pill
-                    val vpnColor = if (vm.hasActiveVpnRoute) Color(0xFF34D399) else Color(0xFFFB7185)
-                    val vpnText = if (vm.hasActiveVpnRoute) {
-                        val ipPart = vm.vpnExitIp.ifBlank { "${vm.vpnHost}:${vm.vpnPort}" }
-                        val ccPart = vm.vpnExitCountry.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
-                        "VPN: $ipPart$ccPart"
-                    } else {
-                        "NO VPN · Direct IP"
+                    // Per-VM or System Open-Source VPN / Unique Exit IP Pill
+                    val systemVpn by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
+                    val isAnyVpnConnected = vm.hasActiveVpnRoute || systemVpn.isConnected
+                    val activeExitCc = when {
+                        vm.hasActiveVpnRoute -> VmProxyHealthService.normalizeCountryIso(vm.vpnExitCountry)
+                        systemVpn.isConnected -> VmProxyHealthService.normalizeCountryIso(systemVpn.countryCode)
+                        else -> ""
+                    }
+                    val hasCountryMismatch = isAnyVpnConnected &&
+                        activeExitCc.length == 2 &&
+                        activeExitCc != currentCountry.isoAlpha2 &&
+                        !( !vm.hasActiveVpnRoute && systemVpn.warpActive )
+                    val vpnColor = when {
+                        hasCountryMismatch -> Color(0xFFFBBF24)
+                        isAnyVpnConnected -> Color(0xFF34D399)
+                        systemVpn.phase == SystemVpnPhase.CONNECTING -> Color(0xFF38BDF8)
+                        else -> Color(0xFFFB7185)
+                    }
+                    val vpnText = when {
+                        hasCountryMismatch -> {
+                            val ipPart = if (vm.hasActiveVpnRoute) vm.vpnExitIp.ifBlank { vm.vpnHost } else systemVpn.exitIp
+                            "VPN: $ipPart ($activeExitCc ≠ ${currentCountry.isoAlpha2})"
+                        }
+                        vm.hasActiveVpnRoute -> {
+                            val ipPart = vm.vpnExitIp.ifBlank { "${vm.vpnHost}:${vm.vpnPort}" }
+                            val ccPart = activeExitCc.takeIf { it.isNotBlank() }?.let { " ($it)" } ?: ""
+                            "VPN: $ipPart$ccPart"
+                        }
+                        systemVpn.isConnected -> {
+                            val providerPart = systemVpn.provider.shortLabel
+                            val ipPart = systemVpn.exitIp.ifBlank { activeExitCc }
+                            "$providerPart: $ipPart (${activeExitCc.ifBlank { "Auto" }})"
+                        }
+                        systemVpn.phase == SystemVpnPhase.CONNECTING -> "VPN Connecting..."
+                        else -> "NO VPN · Direct IP"
                     }
                     Surface(
                         onClick = { navigateTo("https://ipwho.is/") },
@@ -908,8 +939,9 @@ fun VirtualBrowserApp(
                     }
 
                     listOf(
+                        "Whoer.net" to "https://whoer.net/",
                         "Check IP" to "https://ipwho.is/",
-                        "Google Maps" to "https://www.google.com/maps/@${geo.latitude},${geo.longitude},13z?hl=${geo.jsLocaleTag}&gl=${currentCountry.code}",
+                        "Google Maps" to "https://www.google.com/maps/@${geo.latitude},${geo.longitude},13z?hl=${geo.jsLocaleTag}&gl=${currentCountry.isoAlpha2}",
                         "Time & TZ" to "https://time.is",
                         "10MinMail" to "https://10minutemail.com",
                         "TempMail" to "https://temp-mail.org",
@@ -1329,6 +1361,13 @@ internal fun buildFingerprintShimJs(
     val safeGpuRenderer = vm.gpuRenderer.replace("\"", "\\\"")
     val safeTz = geo.timeZoneId.replace("\"", "\\\"")
     val safeLocale = geo.jsLocaleTag.replace("\"", "\\\"")
+    val langArrayJson = geo.acceptLanguageHeader
+        .split(',')
+        .map { it.substringBefore(';').trim() }
+        .filter { it.isNotBlank() }
+        .distinct()
+        .ifEmpty { listOf(geo.jsLocaleTag, "en-US", "en") }
+        .joinToString(",") { "\"${it.replace("\"", "\\\"")}\"" }
     val safeGmsVer = vm.gmsVersionName.replace("\"", "\\\"")
     val safeStoreVer = vm.playStoreVersion.replace("\"", "\\\"")
     val safeGsfId = vm.gsfId.replace("\"", "\\\"")
@@ -1361,7 +1400,7 @@ internal fun buildFingerprintShimJs(
                     offsetMin: ${geo.utcOffsetMinutes},
                     jsOffsetMin: $jsTimezoneOffset,
                     locale: "$safeLocale",
-                    languages: ["$safeLocale", "en-US", "en"],
+                    languages: [$langArrayJson],
                     lat: ${geo.latitude},
                     lng: ${geo.longitude},
                     accuracy: 16.0
@@ -1381,6 +1420,8 @@ internal fun buildFingerprintShimJs(
                 def(navigator, 'vendor', () => "${if (engine == VirtualBrowserEngine.FIREFOX) "" else "Google Inc."}");
                 def(navigator, 'language', () => window.__dsGeoConfig.locale);
                 def(navigator, 'languages', () => window.__dsGeoConfig.languages.slice());
+                def(navigator, 'webdriver', () => false);
+                def(navigator, 'doNotTrack', () => null);
                 const uaDataObj = {
                     brands: [
                         { brand: "Not A(Brand", version: "99" },
@@ -1431,6 +1472,8 @@ internal fun buildFingerprintShimJs(
                 def(screen, 'height', () => $cssHeight);
                 def(screen, 'availWidth', () => $cssWidth);
                 def(screen, 'availHeight', () => $cssHeight);
+                def(screen, 'colorDepth', () => 24);
+                def(screen, 'pixelDepth', () => 24);
 
                 // Per-VM Partitioned localStorage / sessionStorage namespace
                 if (!window.__dsStoragePatched && window.Storage && window.Storage.prototype) {
@@ -1542,6 +1585,27 @@ internal fun buildFingerprintShimJs(
                             safeCfg.iceTransportPolicy = 'relay';
                             safeCfg.iceServers = [];
                             const pc = new origRTC(safeCfg, constraints);
+                            try {
+                                const origAdd = pc.addEventListener.bind(pc);
+                                pc.addEventListener = function(t, fn, opts) {
+                                    if (t === 'icecandidate' && typeof fn === 'function') {
+                                        return origAdd(t, function(ev) {
+                                            if (ev && ev.candidate) return;
+                                            return fn.call(this, ev);
+                                        }, opts);
+                                    }
+                                    return origAdd(t, fn, opts);
+                                };
+                                Object.defineProperty(pc, 'onicecandidate', {
+                                    set: function(fn) {
+                                        origAdd('icecandidate', function(ev) {
+                                            if (ev && ev.candidate) return;
+                                            if (typeof fn === 'function') fn.call(pc, ev);
+                                        });
+                                    },
+                                    configurable: true
+                                });
+                            } catch(e) {}
                             return pc;
                         };
                         WrappedRTC.prototype = origRTC.prototype;
@@ -1555,8 +1619,8 @@ internal fun buildFingerprintShimJs(
                     if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = patchRtcCtor(window.webkitRTCPeerConnection);
                 }
 
-                if (!window.__dsGeoTimePatched) {
-                    window.__dsGeoTimePatched = true;
+                if (!window.__dsGeoTzPatched) {
+                    window.__dsGeoTzPatched = true;
                     const OrigDTF = window.Intl && window.Intl.DateTimeFormat;
                     const origToString = Date.prototype.toString;
                     const origToDateString = Date.prototype.toDateString;
@@ -1662,7 +1726,10 @@ internal fun buildFingerprintShimJs(
                             } catch(e) { return origToString.call(this); }
                         };
                     }
+                }
 
+                if (!window.__dsGeoLocPatched) {
+                    window.__dsGeoLocPatched = true;
                     const makePosition = () => {
                         const c = window.__dsGeoConfig;
                         return {
@@ -1794,6 +1861,25 @@ internal fun buildVpnNetworkBridgeJs(vpnActive: Boolean): String {
                             return Promise.reject(new Error('ServiceWorker isolated while per-VM VPN tunnel is active'));
                         }
                         return origReg.apply(this, arguments);
+                    };
+                }
+
+                if (!navigator.__dsBeaconWrapped && typeof navigator.sendBeacon === 'function') {
+                    navigator.__dsBeaconWrapped = true;
+                    const origBeacon = navigator.sendBeacon.bind(navigator);
+                    navigator.sendBeacon = function(url, data) {
+                        if (window.__dsVpnActive) {
+                            try {
+                                const abs = new URL(String(url || ''), window.location.href).href;
+                                if (window.DroidSpaceBridge && typeof window.DroidSpaceBridge.proxyHttpAsync === 'function' && (abs.startsWith('https://') || abs.startsWith('http://'))) {
+                                    const reqId = 'dsb_' + (++window.__dsProxyReqSeq);
+                                    window.DroidSpaceBridge.proxyHttpAsync(reqId, abs, 'POST', '{}', data !== undefined && data !== null ? String(data) : '');
+                                    return true;
+                                }
+                            } catch(e) {}
+                            return true;
+                        }
+                        return origBeacon.apply(this, arguments);
                     };
                 }
 

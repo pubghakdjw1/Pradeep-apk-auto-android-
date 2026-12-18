@@ -69,6 +69,7 @@ import androidx.compose.material.icons.filled.Terminal
 import androidx.compose.material.icons.filled.TravelExplore
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.ViewCarousel
+import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material.icons.filled.Wifi
 import androidx.compose.material.icons.filled.WifiOff
 import androidx.compose.material3.AlertDialog
@@ -109,6 +110,7 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.Density
 import androidx.compose.ui.unit.IntOffset
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import coil.compose.rememberAsyncImagePainter
 import com.example.R
 import com.example.data.StorageBreakdown
@@ -129,6 +131,9 @@ import com.example.model.VirtualAppSpec
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
 import com.example.model.WallpaperOption
+import com.example.network.OpenSourceVpnProvider
+import com.example.network.SystemVpnPhase
+import com.example.network.SystemVpnStateHolder
 import com.example.ui.virtualapps.MultiWebViewPool
 import com.example.ui.virtualapps.VirtualBrowserApp
 import com.example.ui.virtualapps.VirtualCalculatorApp
@@ -208,9 +213,13 @@ fun VirtualOsShellScreen(
     onToggleDesktopMode: () -> Unit = {},
     onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
     onFormSubmit: (String) -> Unit = {},
-    onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> }
+    onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> },
+    onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
+    onDisconnectOpenVpn: () -> Unit = {},
+    onVpnBookPasswordChange: (String) -> Unit = {}
 ) {
     var showPowerDialog by remember { mutableStateOf(false) }
+    val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
 
     BackHandler {
         val handledInsideVm = onVirtualBack()
@@ -359,7 +368,10 @@ fun VirtualOsShellScreen(
                                     onChoiceEvent = onChoiceEvent,
                                     onFormSubmit = onFormSubmit,
                                     onShufflePersona = onShufflePersona,
-                                    onBrowserLoaded = onBrowserLoaded
+                                    onBrowserLoaded = onBrowserLoaded,
+                                    onConnectOpenVpn = onConnectOpenVpn,
+                                    onDisconnectOpenVpn = onDisconnectOpenVpn,
+                                    onVpnBookPasswordChange = onVpnBookPasswordChange
                                 )
                             }
 
@@ -441,7 +453,16 @@ fun VirtualOsShellScreen(
                                     onBrightnessChange = { onUpdateVm(vm.copy(brightnessPercent = it)) },
                                     onLockDevice = onLockDevice,
                                     onOpenCustomizer = onOpenCustomizer,
-                                    onReboot = onReboot
+                                    onReboot = onReboot,
+                                    onToggleOpenVpn = {
+                                        if (systemVpnState.phase == SystemVpnPhase.CONNECTED ||
+                                            systemVpnState.phase == SystemVpnPhase.CONNECTING
+                                        ) {
+                                            onDisconnectOpenVpn()
+                                        } else {
+                                            onConnectOpenVpn(OpenSourceVpnProvider.AUTO_ALL, "AUTO", "")
+                                        }
+                                    }
                                 )
                             }
 
@@ -737,6 +758,7 @@ internal fun VirtualStatusBar(
     accent: Color,
     onOpenQuickSettings: () -> Unit
 ) {
+    val systemVpn by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
     val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
         VirtualIdentityCatalog.resolveGeoTimezone(vm)
     }
@@ -771,6 +793,25 @@ internal fun VirtualStatusBar(
         }
 
         Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+            if (systemVpn.isConnected || vm.hasActiveVpnRoute) {
+                val vpnLabel = when {
+                    systemVpn.isConnected -> systemVpn.countryCode.ifBlank { "VPN" }
+                    vm.vpnExitCountry.isNotBlank() -> vm.vpnExitCountry
+                    else -> "VPN"
+                }
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                ) {
+                    Icon(
+                        imageVector = Icons.Default.VpnLock,
+                        contentDescription = "Active VPN",
+                        tint = Color(0xFF34D399),
+                        modifier = Modifier.size(14.dp)
+                    )
+                    Text(vpnLabel, style = MaterialTheme.typography.labelSmall, color = Color(0xFF34D399), fontWeight = FontWeight.Bold)
+                }
+            }
             Icon(
                 imageVector = if (runtime.virtualWifiOn) Icons.Default.Wifi else Icons.Default.WifiOff,
                 contentDescription = "Wi-Fi",
@@ -1250,7 +1291,10 @@ internal fun VirtualAppHost(
     onShufflePersona: () -> Unit = {},
     onWebViewportMeasured: (Int, Int) -> Unit = { _, _ -> },
     onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> },
-    onBrowserError: (String?) -> Unit = {}
+    onBrowserError: (String?) -> Unit = {},
+    onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
+    onDisconnectOpenVpn: () -> Unit = {},
+    onVpnBookPasswordChange: (String) -> Unit = {}
 ) {
     when (appId) {
         VirtualAppId.FILES -> VirtualFilesApp(
@@ -1273,7 +1317,10 @@ internal fun VirtualAppHost(
             isDark = vm.forceDarkMode,
             onUpdateVm = onUpdateVm,
             onClearCache = onClearCache,
-            onOpenFullCustomizer = onOpenCustomizer
+            onOpenFullCustomizer = onOpenCustomizer,
+            onConnectOpenVpn = onConnectOpenVpn,
+            onDisconnectOpenVpn = onDisconnectOpenVpn,
+            onVpnBookPasswordChange = onVpnBookPasswordChange
         )
         VirtualAppId.BROWSER_CHROME,
         VirtualAppId.BROWSER_SAMSUNG,

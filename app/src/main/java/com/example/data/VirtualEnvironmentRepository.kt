@@ -13,6 +13,7 @@ import com.example.data.db.VirtualInstalledAppEntity
 import com.example.model.AccentPaletteOption
 import com.example.model.DeviceBrandCatalog
 import com.example.model.GmsVersionPreset
+import com.example.model.IdentityCountry
 import com.example.model.ResolutionPreset
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualAppCatalog
@@ -111,12 +112,13 @@ class VirtualEnvironmentRepository(
         customOsSkin: String? = null,
         customSoc: String? = null,
         customGpuVendor: String? = null,
-        customGpuRenderer: String? = null
+        customGpuRenderer: String? = null,
+        customCountry: IdentityCountry = IdentityCountry.INDIA
     ): Long {
         val storageGb = customStorageGb ?: template.storageGb
         val version = VirtualAndroidVersion.fromApi(customAndroidApi ?: template.androidApi)
         val gmsPreset = GmsVersionPreset.recommendedForApi(version.apiLevel)
-        val persona = VirtualIdentityCatalog.generateUniquePersona()
+        val persona = VirtualIdentityCatalog.generateUniquePersona(country = customCountry)
         val vm = VirtualDeviceEntity(
             name = customName?.takeIf { it.isNotBlank() } ?: template.title,
             androidVersionApi = version.apiLevel,
@@ -165,7 +167,10 @@ class VirtualEnvironmentRepository(
         return newId
     }
 
-    suspend fun createRandomVm(customName: String? = null): VirtualDeviceEntity {
+    suspend fun createRandomVm(
+        customName: String? = null,
+        preferredCountry: IdentityCountry? = null
+    ): VirtualDeviceEntity {
         val brandPreset = DeviceBrandCatalog.brands.random()
         val (modelName, modelCode) = brandPreset.models.random()
         val version = VirtualAndroidVersion.entries.random()
@@ -184,7 +189,8 @@ class VirtualEnvironmentRepository(
             WallpaperOption.MINIMAL_GRID,
             WallpaperOption.NEON_CIRCUIT
         ).random()
-        val persona = VirtualIdentityCatalog.generateUniquePersona()
+        val country = preferredCountry ?: IdentityCountry.INDIA
+        val persona = VirtualIdentityCatalog.generateUniquePersona(country = country)
         val gmsPreset = GmsVersionPreset.recommendedForApi(version.apiLevel)
 
         val vm = VirtualDeviceEntity(

@@ -1,9 +1,12 @@
 package com.example
 
+import android.app.Activity
 import android.os.Bundle
 import androidx.activity.ComponentActivity
+import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.Crossfade
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.fillMaxSize
@@ -38,8 +41,38 @@ class MainActivity : ComponentActivity() {
 
 @Composable
 fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
+    val context = androidx.compose.ui.platform.LocalContext.current
     val uiState by viewModel.uiState.collectAsStateWithLifecycle()
+    val pendingVpnReq by viewModel.pendingVpnPermissionIntent.collectAsStateWithLifecycle()
     val snackbarHostState = remember { SnackbarHostState() }
+
+    val vpnConsentLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.StartActivityForResult()
+    ) { result ->
+        viewModel.onVpnPermissionResult(result.resultCode == Activity.RESULT_OK)
+    }
+
+    val notificationPermissionLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.RequestPermission()
+    ) { _ ->
+        pendingVpnReq?.let { req -> vpnConsentLauncher.launch(req.first) }
+    }
+
+    LaunchedEffect(pendingVpnReq) {
+        val req = pendingVpnReq
+        if (req != null) {
+            if (android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.TIRAMISU &&
+                androidx.core.content.ContextCompat.checkSelfPermission(
+                    context,
+                    android.Manifest.permission.POST_NOTIFICATIONS
+                ) != android.content.pm.PackageManager.PERMISSION_GRANTED
+            ) {
+                notificationPermissionLauncher.launch(android.Manifest.permission.POST_NOTIFICATIONS)
+            } else {
+                vpnConsentLauncher.launch(req.first)
+            }
+        }
+    }
 
     LaunchedEffect(uiState.runtime.snackbarMessage) {
         val msg = uiState.runtime.snackbarMessage
@@ -92,7 +125,10 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onSelectCountry = { country ->
                                         viewModel.setVmIdentityCountry(vm.id, country, applyToAllRunning = false)
                                     },
-                                    onTestVmVpn = { viewModel.testVmVpnIp(vm.id) }
+                                    onTestVmVpn = { viewModel.testVmVpnIp(vm.id) },
+                                    onConnectOpenVpn = viewModel::connectOpenSourceVpn,
+                                    onDisconnectOpenVpn = viewModel::disconnectOpenSourceVpn,
+                                    onVpnBookPasswordChange = viewModel::setVpnBookPassword
                                 )
                             }
                         }
@@ -154,7 +190,10 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onSelectCountry = { country, _ -> viewModel.setVmIdentityCountry(vm.id, country, applyToAllRunning = false) },
                                     onTriggerGrabOtp = { viewModel.triggerGrabOtpAll(vm.id) },
                                     onToggleDesktopMode = { viewModel.toggleBrowserDesktopMode(vm.id) },
-                                    onBrowserLoaded = { url, tabId, title -> viewModel.reportSingleVmBrowserLoaded(url, tabId, title) }
+                                    onBrowserLoaded = { url, tabId, title -> viewModel.reportSingleVmBrowserLoaded(url, tabId, title) },
+                                    onConnectOpenVpn = viewModel::connectOpenSourceVpn,
+                                    onDisconnectOpenVpn = viewModel::disconnectOpenSourceVpn,
+                                    onVpnBookPasswordChange = viewModel::setVpnBookPassword
                                 )
                             }
                         }
@@ -190,6 +229,9 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                 onTestVmVpnIp = viewModel::testVmVpnIp,
                                 onToggleVmVpn = viewModel::toggleVmVpnEnabled,
                                 onDisableAllVpn = viewModel::disableAllMultiVpn,
+                                onConnectOpenVpn = viewModel::connectOpenSourceVpn,
+                                onDisconnectOpenVpn = viewModel::disconnectOpenSourceVpn,
+                                onVpnBookPasswordChange = viewModel::setVpnBookPassword,
                                 onCopyAllVault = viewModel::copyAllVaultCredentials,
                                 onSaveAllVaultToFiles = viewModel::saveAllVaultToFiles,
                                 onTriggerSmartAutoFill = viewModel::triggerSmartAutoFillAll,

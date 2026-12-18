@@ -50,7 +50,17 @@ enum class IdentityCountry(
     UNITED_KINGDOM("UK", "United Kingdom", "+44", "Europe/London", "en-GB", "en-GB,en-US;q=0.9,en;q=0.8"),
     UAE("AE", "United Arab Emirates", "+971", "Asia/Dubai", "en-AE", "en-AE,ar-AE;q=0.9,en;q=0.8"),
     BANGLADESH("BD", "Bangladesh", "+880", "Asia/Dhaka", "en-BD", "en-BD,bn-BD;q=0.9,en;q=0.8"),
-    INDONESIA("ID", "Indonesia", "+62", "Asia/Jakarta", "id-ID", "id-ID,en-US;q=0.9,en;q=0.8");
+    INDONESIA("ID", "Indonesia", "+62", "Asia/Jakarta", "id-ID", "id-ID,en-US;q=0.9,en;q=0.8"),
+    JAPAN("JP", "Japan", "+81", "Asia/Tokyo", "ja-JP", "ja-JP,en-US;q=0.9,en;q=0.8"),
+    SINGAPORE("SG", "Singapore", "+65", "Asia/Singapore", "en-SG", "en-SG,en-US;q=0.9,en;q=0.8"),
+    GERMANY("DE", "Germany", "+49", "Europe/Berlin", "de-DE", "de-DE,en-US;q=0.9,en;q=0.8"),
+    CANADA("CA", "Canada", "+1", "America/Toronto", "en-CA", "en-CA,en-US;q=0.9,en;q=0.8"),
+    FRANCE("FR", "France", "+33", "Europe/Paris", "fr-FR", "fr-FR,en-US;q=0.9,en;q=0.8"),
+    SOUTH_KOREA("KR", "South Korea", "+82", "Asia/Seoul", "ko-KR", "ko-KR,en-US;q=0.9,en;q=0.8"),
+    NETHERLANDS("NL", "Netherlands", "+31", "Europe/Amsterdam", "nl-NL", "nl-NL,en-US;q=0.9,en;q=0.8");
+
+    val isoAlpha2: String
+        get() = if (code.equals("UK", ignoreCase = true)) "GB" else code
 
     companion object {
         fun fromNameOrCode(raw: String?): IdentityCountry {
@@ -59,6 +69,7 @@ enum class IdentityCountry(
             return entries.find {
                 it.displayName.equals(q, ignoreCase = true) ||
                     it.code.equals(q, ignoreCase = true) ||
+                    it.isoAlpha2.equals(q, ignoreCase = true) ||
                     it.name.equals(q, ignoreCase = true)
             } ?: when {
                 q.contains("pak", ignoreCase = true) -> PAKISTAN
@@ -67,6 +78,13 @@ enum class IdentityCountry(
                 q.contains("emirates", ignoreCase = true) || q.contains("dubai", ignoreCase = true) -> UAE
                 q.contains("bangla", ignoreCase = true) -> BANGLADESH
                 q.contains("indo", ignoreCase = true) -> INDONESIA
+                q.contains("japan", ignoreCase = true) -> JAPAN
+                q.contains("singapore", ignoreCase = true) -> SINGAPORE
+                q.contains("german", ignoreCase = true) || q.contains("deutsch", ignoreCase = true) -> GERMANY
+                q.contains("canad", ignoreCase = true) -> CANADA
+                q.contains("franc", ignoreCase = true) -> FRANCE
+                q.contains("korea", ignoreCase = true) -> SOUTH_KOREA
+                q.contains("nether", ignoreCase = true) || q.contains("holland", ignoreCase = true) -> NETHERLANDS
                 else -> INDIA
             }
         }
@@ -425,6 +443,277 @@ object VirtualIdentityCatalog {
         emailDomains = listOf("gmail.com", "yahoo.co.id", "outlook.com")
     )
 
+    private val japanData = CountryLocaleData(
+        country = IdentityCountry.JAPAN,
+        maleFirstNames = listOf(
+            "Haruto", "Riku", "Haru", "Hinata", "Kaito", "Asahi", "Minato", "Sora",
+            "Yuto", "Yuuma", "Ren", "Hayato", "Koki", "Taiga", "Tatsuki", "Sho",
+            "Ryota", "Daisuke", "Kenji", "Takumi", "Daiki", "Naoki", "Kazuki", "Yuki",
+            "Tsubasa", "Shota", "Kenta", "Ryo", "Yusuke", "Masato", "Keita", "Kohei",
+            "Akira", "Hiroto", "Soma", "Itsuki", "Yusei", "Aoi", "Reo", "Sota",
+            "Kota", "Rui", "Shun", "Keisuke", "Tomoya", "Takeru", "Ayato", "Kenshin",
+            "Makoto", "Ryusei"
+        ),
+        femaleFirstNames = listOf(
+            "Himari", "Hina", "Yuna", "Sakura", "Mei", "Rio", "Riko", "Aoi",
+            "Yui", "Mio", "Koharu", "Hana", "Akari", "Tsumugi", "Honoka", "Yuzuki",
+            "Kanon", "Saki", "Rina", "Nanami", "Haruka", "Ayaka", "Misaki", "Natsuki",
+            "Miyu", "Rena", "Kana", "Emi", "Yuka", "Nana", "Mao", "Miku",
+            "Chihiro", "Asuka", "Kaho", "Shiori", "Ayano", "Rika", "Airi", "Momoka",
+            "Fuka", "Kokoro", "Saya", "Yuina", "Risa", "Kaede", "Noa", "Sora",
+            "Rin", "Mana"
+        ),
+        lastNames = listOf(
+            "Sato", "Suzuki", "Takahashi", "Tanaka", "Ito", "Watanabe", "Yamamoto", "Nakamura",
+            "Kobayashi", "Kato", "Yoshida", "Yamada", "Sasaki", "Yamaguchi", "Matsumoto", "Inoue",
+            "Kimura", "Hayashi", "Shimizu", "Yamazaki", "Mori", "Abe", "Ikeda", "Hashimoto",
+            "Ishikawa", "Ogawa", "Maeda", "Okada", "Hasegawa", "Fujita"
+        ),
+        cities = listOf(
+            CityLocaleSeed("Tokyo", "Tokyo", { "${Random.nextInt(100, 199)}-${Random.nextInt(1000, 9999)}" }, listOf("Shibuya-ku Dogenzaka", "Shinjuku Nishi-Shinjuku", "Minato-ku Roppongi", "Chiyoda Marunouchi"), 35.6762, 139.6503, "Asia/Tokyo"),
+            CityLocaleSeed("Osaka", "Osaka", { "${Random.nextInt(530, 559)}-${Random.nextInt(1000, 9999)}" }, listOf("Kita-ku Umeda", "Chuo-ku Namba", "Naniwa-ku Nipponbashi", "Tennoji-ku"), 34.6937, 135.5023, "Asia/Tokyo"),
+            CityLocaleSeed("Yokohama", "Kanagawa", { "${Random.nextInt(220, 245)}-${Random.nextInt(1000, 9999)}" }, listOf("Naka-ku Yamashita", "Nishi-ku Minatomirai", "Kohoku-ku Shin-Yokohama", "Tsurumi-ku"), 35.4437, 139.6380, "Asia/Tokyo"),
+            CityLocaleSeed("Nagoya", "Aichi", { "${Random.nextInt(450, 469)}-${Random.nextInt(1000, 9999)}" }, listOf("Nakamura-ku Meieki", "Naka-ku Sakae", "Higashi-ku", "Chikusa-ku"), 35.1815, 136.9066, "Asia/Tokyo")
+        ),
+        phoneGenerator = {
+            val prefix = listOf("090", "080", "070").random()
+            "$prefix${Random.nextInt(1000, 9999)}${Random.nextInt(1000, 9999)}"
+        },
+        emailDomains = listOf("gmail.com", "yahoo.co.jp", "outlook.jp")
+    )
+
+    private val singaporeData = CountryLocaleData(
+        country = IdentityCountry.SINGAPORE,
+        maleFirstNames = listOf(
+            "Ethan", "Lucas", "Jayden", "Ryan", "Daniel", "Nathan", "Dylan", "Caleb",
+            "Matthew", "Marcus", "Darren", "Bryan", "Kevin", "Aaron", "Benjamin", "Joshua",
+            "Isaac", "Brandon", "Nicholas", "Alvin", "WeiMing", "JunHao", "ZhiHao", "KaiEn",
+            "YiXuan", "JiaHao", "MingWei", "YuHang", "Arjun", "Rohan", "Aryan", "Farhan",
+            "Hakim", "Irfan", "Amir", "Adam", "Liam", "Noah", "Gabriel", "Julian",
+            "Sean", "Timothy", "Kenneth", "Jonathan", "Keith", "Ivan", "Desmond", "Terence",
+            "ZhengWei", "HaoRan"
+        ),
+        femaleFirstNames = listOf(
+            "Chloe", "Sophia", "Emma", "Rachel", "Natalie", "Claire", "Grace", "Hannah",
+            "Nicole", "Michelle", "Ashley", "Cheryl", "Valerie", "Melissa", "Stephanie", "Audrey",
+            "XinYi", "JiaXin", "YuTing", "MeiLing", "HuiMin", "WenXin", "YiTing", "ZhiQing",
+            "Ananya", "Priya", "Kavya", "Nurul", "Aisyah", "Siti", "Farah", "Nadia",
+            "Olivia", "Amelia", "Charlotte", "Isabella", "Megan", "Vanessa", "Evelyn", "Bernice",
+            "Jasmine", "Rebecca", "Amanda", "Samantha", "Crystal", "Charlene", "Joanne", "Sharon",
+            "PeiShan", "ShuHui"
+        ),
+        lastNames = listOf(
+            "Tan", "Lim", "Lee", "Ng", "Ong", "Wong", "Goh", "Chua",
+            "Chan", "Koh", "Teo", "Ang", "Yeo", "Tay", "Ho", "Low",
+            "Sim", "Chong", "Chia", "Soh", "Toh", "Loh", "Foo", "Rahman",
+            "Ismail", "Nair", "Pillai", "Kumar", "Chen", "Zhang"
+        ),
+        cities = listOf(
+            CityLocaleSeed("Singapore", "Central Region", { "${Random.nextInt(188000, 299999)}" }, listOf("Orchard Road", "Marina Bay Blvd", "Raffles Quay", "Victoria Street"), 1.3521, 103.8198, "Asia/Singapore"),
+            CityLocaleSeed("Tampines", "East Region", { "${Random.nextInt(520100, 529999)}" }, listOf("Tampines Central 5", "Tampines Ave 4", "Simei Street 3", "Bedok North Ave 3"), 1.3496, 103.9568, "Asia/Singapore"),
+            CityLocaleSeed("Jurong East", "West Region", { "${Random.nextInt(600100, 609999)}" }, listOf("Jurong Gateway Rd", "Boon Lay Way", "Clementi Ave 3", "Bukit Batok Central"), 1.3329, 103.7436, "Asia/Singapore"),
+            CityLocaleSeed("Woodlands", "North Region", { "${Random.nextInt(730100, 739999)}" }, listOf("Woodlands Square", "Causeway Point", "Yishun Central 1", "Ang Mo Kio Ave 8"), 1.4382, 103.7890, "Asia/Singapore")
+        ),
+        phoneGenerator = {
+            val prefix = listOf("81", "82", "83", "84", "91", "92", "96", "98").random()
+            "$prefix${Random.nextInt(100000, 999999)}"
+        },
+        emailDomains = listOf("gmail.com", "outlook.com", "yahoo.com.sg")
+    )
+
+    private val germanyData = CountryLocaleData(
+        country = IdentityCountry.GERMANY,
+        maleFirstNames = listOf(
+            "Lukas", "Leon", "Maximilian", "Felix", "Jonas", "Paul", "Tim", "Julian",
+            "Moritz", "Niklas", "Tobias", "Fabian", "Florian", "Jan", "Philipp", "David",
+            "Jakob", "Emil", "Matteo", "Noah", "Elias", "Ben", "Finn", "Theo",
+            "Henry", "Anton", "Oskar", "Carl", "Simon", "Stefan", "Daniel", "Markus",
+            "Sebastian", "Christian", "Andreas", "Matthias", "Thomas", "Michael", "Martin", "Dennis",
+            "Dominik", "Patrick", "Kevin", "Sascha", "Marco", "Bastian", "Henrik", "Kilian",
+            "Lasse", "Lennard"
+        ),
+        femaleFirstNames = listOf(
+            "Hannah", "Mia", "Emma", "Sofia", "Emilia", "Lina", "Lea", "Lena",
+            "Anna", "Laura", "Marie", "Sophie", "Julia", "Sarah", "Johanna", "Clara",
+            "Amelie", "Charlotte", "Maja", "Frieda", "Ida", "Lotta", "Greta", "Paula",
+            "Nele", "Marlene", "Nora", "Helena", "Klara", "Luisa", "Katharina", "Lisa",
+            "Jana", "Annika", "Nina", "Alina", "Vanessa", "Melanie", "Franziska", "Carolin",
+            "Theresa", "Miriam", "Tabea", "Svenja", "Pia", "Elena", "Antonia", "Verena",
+            "Celine", "Anja"
+        ),
+        lastNames = listOf(
+            "Mueller", "Schmidt", "Schneider", "Fischer", "Weber", "Meyer", "Wagner", "Becker",
+            "Schulz", "Hoffmann", "Schaefer", "Koch", "Bauer", "Richter", "Klein", "Wolf",
+            "Schroeder", "Neumann", "Schwarz", "Zimmermann", "Braun", "Krueger", "Hofmann", "Hartmann",
+            "Lange", "Schmitt", "Werner", "Schmitz", "Krause", "Meier"
+        ),
+        cities = listOf(
+            CityLocaleSeed("Berlin", "Berlin", { "${Random.nextInt(10115, 14199)}" }, listOf("Friedrichstrasse", "Kurfuerstendamm", "Alexanderplatz", "Torstrasse"), 52.5200, 13.4050, "Europe/Berlin"),
+            CityLocaleSeed("Munich", "Bavaria", { "${Random.nextInt(80331, 81929)}" }, listOf("Marienplatz", "Leopoldstrasse", "Maximilianstrasse", "Kaufingerstrasse"), 48.1351, 11.5820, "Europe/Berlin"),
+            CityLocaleSeed("Frankfurt", "Hesse", { "${Random.nextInt(60306, 60599)}" }, listOf("Zeil", "Kaiserstrasse", "Berger Strasse", "Mainzer Landstrasse"), 50.1109, 8.6821, "Europe/Berlin"),
+            CityLocaleSeed("Hamburg", "Hamburg", { "${Random.nextInt(20095, 22769)}" }, listOf("Moenckebergstrasse", "Reeperbahn", "Jungfernstieg", "Eppendorfer Landstrasse"), 53.5511, 9.9937, "Europe/Berlin")
+        ),
+        phoneGenerator = {
+            val prefix = listOf("0151", "0152", "0160", "0170", "0171", "0176").random()
+            "$prefix${Random.nextInt(1000000, 9999999)}"
+        },
+        emailDomains = listOf("gmail.com", "gmx.de", "web.de", "outlook.de")
+    )
+
+    private val canadaData = CountryLocaleData(
+        country = IdentityCountry.CANADA,
+        maleFirstNames = listOf(
+            "Liam", "Noah", "Oliver", "Jack", "Lucas", "Benjamin", "William", "Leo",
+            "Theodore", "Ethan", "Jacob", "Logan", "Owen", "James", "Nathan", "Thomas",
+            "Samuel", "Alexander", "Matthew", "Daniel", "Ryan", "Connor", "Dylan", "Carter",
+            "Mason", "Hunter", "Caleb", "Henry", "Gabriel", "Isaac", "Aiden", "Wyatt",
+            "Sebastian", "Julian", "Evan", "Luke", "Austin", "Tyler", "Jordan", "Cameron",
+            "Cole", "Nolan", "Blake", "Chase", "Gavin", "Adam", "Zachary", "Brandon",
+            "Joshua", "Declan"
+        ),
+        femaleFirstNames = listOf(
+            "Olivia", "Emma", "Charlotte", "Amelia", "Sophia", "Chloe", "Ava", "Mia",
+            "Isabella", "Lily", "Hannah", "Emily", "Abigail", "Ella", "Harper", "Grace",
+            "Evelyn", "Zoe", "Avery", "Aria", "Scarlett", "Claire", "Alice", "Maya",
+            "Sophie", "Nora", "Mila", "Audrey", "Victoria", "Natalie", "Madison", "Brooklyn",
+            "Savannah", "Leah", "Hailey", "Sarah", "Rachel", "Lauren", "Megan", "Kayla",
+            "Eleanor", "Hazel", "Violet", "Stella", "Ruby", "Lucy", "Paisley", "Sadie",
+            "Ellie", "Mackenzie"
+        ),
+        lastNames = listOf(
+            "Smith", "Brown", "Tremblay", "Martin", "Roy", "Wilson", "MacDonald", "Gagnon",
+            "Johnson", "Taylor", "Cote", "Campbell", "Anderson", "Leblanc", "Lee", "Jones",
+            "White", "Williams", "Miller", "Thompson", "Clark", "Bouchard", "Gauthier", "Morin",
+            "Lavoie", "Pelletier", "Young", "Scott", "Stewart", "Reid"
+        ),
+        cities = listOf(
+            CityLocaleSeed("Toronto", "Ontario", { "M${Random.nextInt(1, 9)}V ${Random.nextInt(1, 9)}A${Random.nextInt(1, 9)}" }, listOf("Yonge Street", "Queen Street West", "Bloor Street", "Bay Street"), 43.6532, -79.3832, "America/Toronto"),
+            CityLocaleSeed("Vancouver", "British Columbia", { "V${Random.nextInt(5, 6)}K ${Random.nextInt(1, 9)}B${Random.nextInt(1, 9)}" }, listOf("Robson Street", "Granville Street", "West Georgia St", "Commercial Drive"), 49.2827, -123.1207, "America/Vancouver"),
+            CityLocaleSeed("Montreal", "Quebec", { "H${Random.nextInt(1, 4)}A ${Random.nextInt(1, 9)}C${Random.nextInt(1, 9)}" }, listOf("Rue Sainte-Catherine", "Boulevard Saint-Laurent", "Rue Sherbrooke", "Avenue du Parc"), 45.5017, -73.5673, "America/Toronto"),
+            CityLocaleSeed("Calgary", "Alberta", { "T${Random.nextInt(1, 3)}P ${Random.nextInt(1, 9)}E${Random.nextInt(1, 9)}" }, listOf("17 Ave SW", "Stephen Avenue", "Kensington Rd NW", "Macleod Trail"), 51.0447, -114.0719, "America/Edmonton")
+        ),
+        phoneGenerator = {
+            val area = listOf("416", "647", "604", "514", "403", "613", "780").random()
+            "$area${Random.nextInt(200, 999)}${Random.nextInt(1000, 9999)}"
+        },
+        emailDomains = listOf("gmail.com", "outlook.com", "icloud.com", "yahoo.ca")
+    )
+
+    private val franceData = CountryLocaleData(
+        country = IdentityCountry.FRANCE,
+        maleFirstNames = listOf(
+            "Gabriel", "Leo", "Raphael", "Arthur", "Louis", "Lucas", "Adam", "Maël",
+            "Jules", "Hugo", "Liam", "Noah", "Sacha", "Gabin", "Eden", "Nathan",
+            "Paul", "Aaron", "Tom", "Mohamed", "Theo", "Ethan", "Nolan", "Enzo",
+            "Baptiste", "Antoine", "Alexandre", "Maxime", "Clément", "Romain", "Julien", "Nicolas",
+            "Thomas", "Pierre", "Valentin", "Victor", "Mathis", "Quentin", "Axel", "Evan",
+            "Camille", "Gaspard", "Marius", "Robin", "Bastien", "Adrien", "Simon", "Benjamin",
+            "Florian", "Damien"
+        ),
+        femaleFirstNames = listOf(
+            "Jade", "Louise", "Emma", "Ambre", "Alice", "Rose", "Anna", "Alba",
+            "Romy", "Mia", "Lina", "Lou", "Julia", "Chloe", "Ines", "Agathe",
+            "Jeanne", "Iris", "Léa", "Manon", "Camille", "Sarah", "Clara", "Zoé",
+            "Eva", "Lucie", "Charlotte", "Juliette", "Margaux", "Anaïs", "Océane", "Marie",
+            "Pauline", "Mathilde", "Laura", "Elise", "Célia", "Noémie", "Mélissa", "Nina",
+            "Victoire", "Apolline", "Adèle", "Roxane", "Romane", "Héloïse", "Louna", "Capucine",
+            "Solène", "Clémence"
+        ),
+        lastNames = listOf(
+            "Martin", "Bernard", "Thomas", "Petit", "Robert", "Richard", "Durand", "Dubois",
+            "Moreau", "Laurent", "Simon", "Michel", "Lefebvre", "Leroy", "Roux", "David",
+            "Bertrand", "Morel", "Fournier", "Girard", "Bonnet", "Dupont", "Lambert", "Fontaine",
+            "Rousseau", "Vincent", "Muller", "Lefevre", "Faure", "Andre"
+        ),
+        cities = listOf(
+            CityLocaleSeed("Paris", "Ile-de-France", { "${Random.nextInt(75001, 75020)}" }, listOf("Rue de Rivoli", "Avenue des Champs-Elysees", "Boulevard Saint-Germain", "Rue Lafayette"), 48.8566, 2.3522, "Europe/Paris"),
+            CityLocaleSeed("Lyon", "Auvergne-Rhone-Alpes", { "${Random.nextInt(69001, 69009)}" }, listOf("Rue de la Republique", "Cours Lafayette", "Quai Saint-Antoine", "Avenue Jean Jaures"), 45.7640, 4.8357, "Europe/Paris"),
+            CityLocaleSeed("Marseille", "Provence-Alpes-Cote d'Azur", { "${Random.nextInt(13001, 13016)}" }, listOf("La Canebiere", "Rue Saint-Ferreol", "Avenue du Prado", "Boulevard Longchamp"), 43.2965, 5.3698, "Europe/Paris"),
+            CityLocaleSeed("Toulouse", "Occitanie", { "${Random.nextInt(31000, 31500)}" }, listOf("Rue d'Alsace-Lorraine", "Place du Capitole", "Allees Jean Jaures", "Rue Saint-Rome"), 43.6047, 1.4442, "Europe/Paris")
+        ),
+        phoneGenerator = {
+            val prefix = listOf("06", "07").random()
+            "$prefix${Random.nextInt(10000000, 99999999)}"
+        },
+        emailDomains = listOf("gmail.com", "orange.fr", "outlook.fr", "yahoo.fr")
+    )
+
+    private val southKoreaData = CountryLocaleData(
+        country = IdentityCountry.SOUTH_KOREA,
+        maleFirstNames = listOf(
+            "Minjun", "Seojun", "Doyun", "Yejun", "Siwoo", "Juwon", "Hajun", "Jiho",
+            "Jihu", "Junseo", "Hyunwoo", "Minseok", "Jiwon", "Seungmin", "Donghyun", "Taehyun",
+            "Jaehyun", "Minho", "Junho", "Sungmin", "Sunghoon", "Youngho", "Kyungmin", "Jaewoo",
+            "Sanghun", "Hyeon", "Eunwoo", "Gunwoo", "Woojin", "Suho", "Haru", "Yul",
+            "Dohyun", "Seungwoo", "Chanwoo", "Kihyun", "Inho", "Jinwoo", "Seokjin", "Yoonsung",
+            "Jisung", "Changmin", "Byungchul", "Hoseok", "Jungwoo", "Minhyuk", "Sihyun", "Taeoh",
+            "Wonjun", "Yuchan"
+        ),
+        femaleFirstNames = listOf(
+            "Seoyeon", "Seoyun", "Jiwoo", "Seohyun", "Minseo", "Haeun", "Jimin", "Subin",
+            "Yuna", "Chaeun", "Sia", "Hayun", "Jiyun", "Sua", "Dain", "Eunseo",
+            "Yejin", "Soojin", "Hyeri", "Jisoo", "Minji", "Hyejin", "Nayeon", "Soyeon",
+            "Yeonwoo", "Gaeun", "Chaewon", "Yerin", "Dahyun", "Jieun", "Bora", "Heejin",
+            "Seulgi", "Hyunjoo", "Eunji", "Kyungmi", "Mina", "Sora", "Ara", "Yujin",
+            "Hanbyeol", "Eunbi", "Sujin", "Nari", "Jihye", "Yuri", "Ayoung", "Rina",
+            "Somin", "Dayeon"
+        ),
+        lastNames = listOf(
+            "Kim", "Lee", "Park", "Choi", "Jung", "Kang", "Cho", "Yoon",
+            "Jang", "Lim", "Han", "Oh", "Seo", "Shin", "Kwon", "Hwang",
+            "Ahn", "Song", "Yoo", "Hong", "Jeon", "Ko", "Moon", "Yang",
+            "Son", "Bae", "Baek", "Heo", "Noh", "Nam"
+        ),
+        cities = listOf(
+            CityLocaleSeed("Seoul", "Seoul", { "${Random.nextInt(10000, 88999)}".padStart(5, '0') }, listOf("Gangnam-daero", "Teheran-ro", "Jongno-ro", "Itaewon-ro"), 37.5665, 126.9780, "Asia/Seoul"),
+            CityLocaleSeed("Busan", "Busan", { "${Random.nextInt(46000, 49599)}" }, listOf("Haeundae Beach Rd", "Seomyeon Jungang-daero", "Gwangbok-ro", "Centum Nam-daero"), 35.1796, 129.0756, "Asia/Seoul"),
+            CityLocaleSeed("Incheon", "Incheon", { "${Random.nextInt(21000, 23099)}" }, listOf("Songdo Convensia-daero", "Bupyeong-daero", "Inha-ro", "Central-ro"), 37.4563, 126.7052, "Asia/Seoul"),
+            CityLocaleSeed("Daegu", "Daegu", { "${Random.nextInt(41000, 43099)}" }, listOf("Dongseong-ro", "Dalgubeol-daero", "Suseong-ro", "Jungang-daero"), 35.8714, 128.6014, "Asia/Seoul")
+        ),
+        phoneGenerator = {
+            "010${Random.nextInt(2000, 9999)}${Random.nextInt(1000, 9999)}"
+        },
+        emailDomains = listOf("gmail.com", "naver.com", "kakao.com")
+    )
+
+    private val netherlandsData = CountryLocaleData(
+        country = IdentityCountry.NETHERLANDS,
+        maleFirstNames = listOf(
+            "Noah", "Lucas", "Levi", "Finn", "Daan", "Sem", "Milan", "Bram",
+            "Luuk", "Mees", "Liam", "James", "Jesse", "Noud", "Sam", "Thijs",
+            "Max", "Lars", "Stijn", "Gijs", "Tijn", "Joep", "Floris", "Ruben",
+            "Thomas", "Sven", "Tim", "Julian", "Olivier", "Hugo", "Benjamin", "Jasper",
+            "Willem", "Pieter", "Jeroen", "Bas", "Sander", "Koen", "Niels", "Martijn",
+            "Casper", "Roan", "Teun", "Guus", "Hidde", "Jelle", "Kyan", "Mats",
+            "Pepijn", "Timo"
+        ),
+        femaleFirstNames = listOf(
+            "Emma", "Julia", "Mila", "Sophie", "Zoë", "Sara", "Nora", "Yara",
+            "Liv", "Tess", "Olivia", "Lotte", "Saar", "Evi", "Anna", "Eva",
+            "Fenna", "Lynn", "Lauren", "Roos", "Isa", "Maud", "Nina", "Noa",
+            "Sanne", "Fleur", "Lisa", "Anouk", "Lieke", "Femke", "Maaike", "Esmee",
+            "Iris", "Vera", "Hanna", "Elise", "Amber", "Merel", "Linde", "Bente",
+            "Elin", "Hailey", "Jasmijn", "Luna", "Nova", "Puck", "Quinty", "Suze",
+            "Veerle", "Bo"
+        ),
+        lastNames = listOf(
+            "De Jong", "Jansen", "De Vries", "Van den Berg", "Van Dijk", "Bakker", "Visser", "Smit",
+            "Meijer", "De Boer", "Mulder", "De Groot", "Bos", "Vos", "Peters", "Hendriks",
+            "Van Leeuwen", "Dekker", "Brouwer", "De Wit", "Dijkstra", "Smeets", "Van der Linden", "Kok",
+            "Vermeer", "Kuijpers", "Hoekstra", "Kramer", "Jacobs", "De Ruiter"
+        ),
+        cities = listOf(
+            CityLocaleSeed("Amsterdam", "North Holland", { "${Random.nextInt(1011, 1099)} AB" }, listOf("Kalverstraat", "Damrak", "Keizersgracht", "Prinsengracht"), 52.3676, 4.9041, "Europe/Amsterdam"),
+            CityLocaleSeed("Rotterdam", "South Holland", { "${Random.nextInt(3011, 3089)} CD" }, listOf("Coolsingel", "Lijnbaan", "Witte de Withstraat", "Blaak"), 51.9244, 4.4777, "Europe/Amsterdam"),
+            CityLocaleSeed("Utrecht", "Utrecht", { "${Random.nextInt(3511, 3585)} EF" }, listOf("Oudegracht", "Hoog Catharijne", "Voorstraat", "Nachtegaalstraat"), 52.0907, 5.1214, "Europe/Amsterdam"),
+            CityLocaleSeed("Eindhoven", "North Brabant", { "${Random.nextInt(5611, 5658)} GH" }, listOf("Stratumseind", "Demer", "Vestdijk", "Strijp-S"), 51.4416, 5.4697, "Europe/Amsterdam")
+        ),
+        phoneGenerator = {
+            "06${Random.nextInt(10000000, 99999999)}"
+        },
+        emailDomains = listOf("gmail.com", "outlook.com", "ziggo.nl")
+    )
+
     private val localeByCountry: Map<IdentityCountry, CountryLocaleData> = listOf(
         indiaData,
         pakistanData,
@@ -432,7 +721,14 @@ object VirtualIdentityCatalog {
         ukData,
         uaeData,
         bangladeshData,
-        indonesiaData
+        indonesiaData,
+        japanData,
+        singaporeData,
+        germanyData,
+        canadaData,
+        franceData,
+        southKoreaData,
+        netherlandsData
     ).associateBy { it.country }
 
     fun firstNameCountForCountry(country: IdentityCountry): Int {

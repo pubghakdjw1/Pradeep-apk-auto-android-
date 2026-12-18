@@ -19,10 +19,18 @@ import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.BackgroundProxyPingPool
+import com.example.network.OpenSourceVpnProvider
+import com.example.network.OpenSourceVpnProviders
+import com.example.network.OpenVpnProtocolUtils
+import com.example.network.ParsedProxyEndpoint
 import com.example.network.ProxyParser
+import com.example.network.VerifiedIpResult
 import com.example.network.VmProxyHealthService
 import com.example.network.VmProxyNetworkPool
 import com.example.network.VmVpnProtocol
+import com.example.network.WireGuardCrypto
+import com.example.ui.virtualapps.BrowserFormScripts
 import com.example.ui.virtualapps.buildAudioStreamGuardJs
 import com.example.ui.virtualapps.buildBrowserClientHints
 import com.example.ui.virtualapps.buildFingerprintShimJs
@@ -803,5 +811,405 @@ class ExampleUnitTest {
             vmFingerprintSignature(orbotVm, VirtualBrowserEngine.CHROME, false),
             vmFingerprintSignature(directVm, VirtualBrowserEngine.CHROME, false)
         )
+    }
+
+    @Test
+    fun `wireguard rfc7748 x25519 blake2s chacha20poly1305 and warp initiation work accurately`() {
+        // RFC 7748 Section 6.1 Curve25519 official test vector:
+        // Alice priv = 77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a
+        // Alice pub  = 8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a
+        fun hexToBytes(hex: String): ByteArray =
+            hex.chunked(2).map { it.toInt(16).toByte() }.toByteArray()
+
+        fun bytesToHex(b: ByteArray): String =
+            b.joinToString("") { "%02x".format(it.toInt() and 0xFF) }
+
+        val alicePriv = hexToBytes("77076d0a7318a57d3c16c17251b26645df4c2f87ebc0992ab177fba51db92c2a")
+        val alicePub = WireGuardCrypto.publicKey(alicePriv)
+        assertEquals(
+            "8520f0098930a754748b7ddcb43ef75a0dbf3a0d26381af4eba4a98eaa9b4e6a",
+            bytesToHex(alicePub)
+        )
+
+        // RFC 7693 Appendix B BLAKE2s("abc") -> 508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982
+        val b2s = WireGuardCrypto.blake2s("abc".toByteArray(Charsets.US_ASCII))
+        assertEquals(
+            "508c5e8c327c14e2e1a72ba34eeb452f37458b209ed63a294d999b4c86675982",
+            bytesToHex(b2s)
+        )
+
+        // RFC 8439 ChaCha20-Poly1305 AEAD round-trip + tamper detection
+        val key = ByteArray(32) { (it + 1).toByte() }
+        val nonce = WireGuardCrypto.wireguardNonce(42L)
+        val aad = "wg-aad".toByteArray()
+        val msg = "Cloudflare WARP WireGuard payload".toByteArray()
+        val sealed = WireGuardCrypto.aeadEncrypt(key, nonce, msg, aad)
+        assertEquals(msg.size + 16, sealed.size)
+        assertEquals("Cloudflare WARP WireGuard payload", String(WireGuardCrypto.aeadDecrypt(key, nonce, sealed, aad)!!))
+        val tampered = sealed.copyOf().also { it[0] = (it[0].toInt() xor 0xFF).toByte() }
+        assertEquals(null, WireGuardCrypto.aeadDecrypt(key, nonce, tampered, aad))
+
+        // WireGuard initiation packet layout (148 bytes, type 1, 3-byte WARP reserved header)
+        val serverPriv = hexToBytes("5dab087e624a8a4b79e17f8b83800ee66f3bb1292618b6fd1c2f8b27ff88e0eb")
+        val serverPub = WireGuardCrypto.publicKey(serverPriv)
+        val reserved = byteArrayOf(0x11, 0x22, 0x33)
+        val (pkt, hs) = WireGuardCrypto.createInitiation(
+            clientPriv = alicePriv,
+            serverPub = serverPub,
+            reserved3 = reserved,
+            senderIndex = 0x12345678,
+            timestamp12 = ByteArray(12) { 1 }
+        )
+        assertEquals(148, pkt.size)
+        assertEquals(0x01.toByte(), pkt[0])
+        assertEquals(0x11.toByte(), pkt[1])
+        assertEquals(0x22.toByte(), pkt[2])
+        assertEquals(0x33.toByte(), pkt[3])
+        assertEquals(32, hs.chainingKey.size)
+    }
+
+    @Test
+    fun `warp json vpngate csv ranking and vpnbook html scraping support auto country failover`() {
+        val warpJson = """
+            {
+              "config": {
+                "client_id": "ESIz",
+                "interface": { "addresses": { "v4": "172.16.0.2/32" } },
+                "peers": [{
+                  "public_key": "bmXOC+F1FxEMF9dyiK2H5/1SUtzH0JuVo51h2wPfgyo=",
+                  "endpoint": { "v4": "162.159.193.5:2408" }
+                }]
+              }
+            }
+        """.trimIndent()
+        val warpConfigs = OpenSourceVpnProviders.parseWarpRegistrationResponse(warpJson, "testPriv==")
+        assertTrue(warpConfigs.isNotEmpty())
+        assertEquals("172.16.0.2", warpConfigs.first().clientAddressV4)
+        assertEquals("162.159.193.5", warpConfigs.first().endpointHost)
+        assertEquals(2408, warpConfigs.first().endpointPort)
+        assertEquals(0x11.toByte(), warpConfigs.first().reservedBytes[0])
+
+        val sampleOvpn = """
+            client
+            proto tcp
+            remote 203.0.113.50 443
+            cipher AES-128-CBC
+            auth SHA1
+            auth-user-pass
+            <ca>
+            -----BEGIN CERTIFICATE-----
+            MIICdummyCA==
+            -----END CERTIFICATE-----
+            </ca>
+        """.trimIndent()
+        val parsedOvpn = OpenVpnProtocolUtils.parseOvpnConfig(sampleOvpn)!!
+        assertEquals("203.0.113.50", parsedOvpn.remoteHost)
+        assertEquals(443, parsedOvpn.remotePort)
+        assertTrue(parsedOvpn.useTcp)
+        assertTrue(parsedOvpn.requiresUserPass)
+
+        val ovpnB64 = java.util.Base64.getEncoder().encodeToString(sampleOvpn.toByteArray())
+        val csv = """
+            *vpn_servers
+            #HostName,IP,Score,Ping,Speed,CountryLong,CountryShort,NumVpnSessions,Uptime,TotalUsers,TotalTraffic,LogType,Operator,Message,OpenVPN_ConfigData_Base64
+            vpn-jp,198.51.100.1,900000,18,120000000,Japan,JP,12,1000,50,1000,2wk,Admin,,$ovpnB64
+            vpn-us,203.0.113.2,800000,45,90000000,United States,US,8,1000,40,1000,2wk,Admin,,$ovpnB64
+            vpn-kr,192.0.2.3,700000,22,80000000,Korea Republic of,KR,5,1000,20,1000,2wk,Admin,,$ovpnB64
+        """.trimIndent()
+        val servers = OpenSourceVpnProviders.parseVpnGateCsv(csv)
+        assertEquals(3, servers.size)
+        val rankedUs = OpenSourceVpnProviders.rankVpnGateServers(servers, "US")
+        assertEquals("US", rankedUs[0].countryShort)
+        // Auto-failover keeps other available countries ready behind preferred country
+        assertEquals(3, rankedUs.size)
+        assertEquals("JP", rankedUs[1].countryShort)
+
+        val rankedAuto = OpenSourceVpnProviders.rankVpnGateServers(servers, null)
+        assertEquals("JP", rankedAuto[0].countryShort)
+
+        val vpnBookHtml = """
+            <a href="/free-openvpn-account/vpnbook-openvpn-de4.zip">DE4</a>
+            <a href="/free-openvpn-account/vpnbook-openvpn-jp99.zip">JP99</a>
+            <li>Username: <strong>vpnbook</strong></li>
+            <li>Password: <strong>a7b9x2m</strong></li>
+        """.trimIndent()
+        val bookCatalog = OpenSourceVpnProviders.parseVpnBookHtml(vpnBookHtml)
+        assertEquals("a7b9x2m", bookCatalog.detectedPassword)
+        assertTrue(bookCatalog.servers.any { it.id == "de4" && it.countryCode == "DE" })
+        assertTrue(bookCatalog.servers.any { it.id == "jp99" })
+
+        val push = OpenVpnProtocolUtils.parsePushReply(
+            "PUSH_REPLY,route 10.8.0.1,ifconfig 10.211.1.14 255.255.0.0,dhcp-option DNS 1.1.1.1,cipher AES-256-GCM"
+        )
+        assertEquals("10.211.1.14", push.localIp)
+        assertEquals(16, push.prefixLength)
+        assertEquals(listOf("1.1.1.1"), push.dnsServers)
+        assertEquals("AES-256-GCM", push.negotiatedCipher)
+
+        val prfOut = OpenVpnProtocolUtils.openVpnPrf(
+            secret = ByteArray(48) { it.toByte() },
+            label = "OpenVPN key expansion",
+            clientSeed = ByteArray(32) { 1 },
+            serverSeed = ByteArray(32) { 2 },
+            clientSid = ByteArray(8) { 3 },
+            serverSid = ByteArray(8) { 4 },
+            outLen = 256
+        )
+        assertEquals(256, prfOut.size)
+        assertEquals(OpenSourceVpnProvider.CLOUDFLARE_WARP, OpenSourceVpnProvider.fromKey("CLOUDFLARE_WARP"))
+    }
+
+    @Test
+    fun `ten open source vpn engines parsers and leap config extraction work accurately`() {
+        // 10 open-source engines + AUTO_ALL = 11 entries with unique keys
+        assertEquals(11, OpenSourceVpnProvider.entries.size)
+        assertEquals(11, OpenSourceVpnProvider.entries.map { it.key }.toSet().size)
+        assertEquals(OpenSourceVpnProvider.RISEUP_VPN, OpenSourceVpnProvider.fromKey("RISEUP_VPN"))
+        assertEquals(OpenSourceVpnProvider.CALYX_VPN, OpenSourceVpnProvider.fromKey("CALYX_VPN"))
+        assertEquals(OpenSourceVpnProvider.VPNGATE_MIRROR, OpenSourceVpnProvider.fromKey("VPNGATE_MIRROR"))
+        assertEquals(OpenSourceVpnProvider.AUTO_OVPN, OpenSourceVpnProvider.fromKey("AUTO_OVPN"))
+        assertEquals(OpenSourceVpnProvider.IPSPEED_VPN, OpenSourceVpnProvider.fromKey("IPSPEED_VPN"))
+        assertEquals(OpenSourceVpnProvider.FREE_OPENVPN, OpenSourceVpnProvider.fromKey("FREE_OPENVPN"))
+        assertEquals(OpenSourceVpnProvider.VPN_JANTIT, OpenSourceVpnProvider.fromKey("VPN_JANTIT"))
+
+        // LEAP cert/key bundle + EIP JSON parser (RiseupVPN & CalyxVPN)
+        val pemBundle = """
+            -----BEGIN RSA PRIVATE KEY-----
+            MIIEowIBAAKCAQEAtestKey==
+            -----END RSA PRIVATE KEY-----
+            -----BEGIN CERTIFICATE-----
+            MIIDtestCert==
+            -----END CERTIFICATE-----
+        """.trimIndent()
+        val (certPem, keyPem) = OpenSourceVpnProviders.splitPemCertificateAndKey(pemBundle)
+        assertTrue(certPem.contains("BEGIN CERTIFICATE"))
+        assertTrue(keyPem.contains("BEGIN RSA PRIVATE KEY"))
+
+        val eipJson = """
+            {
+              "locations": {
+                "paris": { "country_code": "FR", "name": "Paris" },
+                "nyc": { "country_code": "US", "name": "New York" }
+              },
+              "openvpn_configuration": { "cipher": "AES-256-GCM", "auth": "SHA512" },
+              "gateways": [
+                {
+                  "host": "gw-us.riseup.net",
+                  "ip_address": "198.51.100.41",
+                  "location": "nyc",
+                  "capabilities": { "transport": [{ "type": "openvpn", "protocols": ["tcp", "udp"], "ports": ["443", "1194"] }] }
+                },
+                {
+                  "host": "gw-fr.riseup.net",
+                  "ip_address": "203.0.113.71",
+                  "location": "paris",
+                  "capabilities": { "transport": [{ "type": "openvpn", "protocols": ["tcp"], "ports": ["443"] }] }
+                }
+              ]
+            }
+        """.trimIndent()
+        val leapList = OpenSourceVpnProviders.parseLeapEipServiceJson(
+            jsonBody = eipJson,
+            caPem = "-----BEGIN CERTIFICATE-----\nCA\n-----END CERTIFICATE-----",
+            certPem = certPem,
+            keyPem = keyPem,
+            preferredCountryIso = "FR"
+        )
+        assertTrue(leapList.isNotEmpty())
+        assertEquals("FR", leapList.first().countryCode)
+        assertEquals(443, leapList.first().port)
+        assertTrue(leapList.first().useTcp)
+
+        // VPN Gate GitHub mirror JSON parser
+        val sampleOvpn = "client\nproto tcp\nremote 198.51.100.9 443\n<ca>\n-----BEGIN CERTIFICATE-----\nCA==\n-----END CERTIFICATE-----\n</ca>"
+        val b64 = java.util.Base64.getEncoder().encodeToString(sampleOvpn.toByteArray())
+        val mirrorJson = """{"data":[{"ip":"198.51.100.9","host_name":"vg-in","country_short":"IN","country_long":"India","score":50000,"ping":22,"speed":90000000,"openvpn_config_data_base64":"$b64"}]}"""
+        val mirrorServers = OpenSourceVpnProviders.parseVpnGateMirrorJson(mirrorJson)
+        assertEquals(1, mirrorServers.size)
+        assertEquals("IN", mirrorServers.first().countryShort)
+
+        // GitHub Auto-OVPN listing parser
+        val ghJson = """[{"name":"tokyo-jp.ovpn","download_url":"https://raw.githubusercontent.com/9xN/auto-ovpn/main/tokyo-jp.ovpn"}]"""
+        val ghItems = OpenSourceVpnProviders.parseGitHubOvpnListing(ghJson)
+        assertEquals(1, ghItems.size)
+        assertEquals("JP", ghItems.first().countryCode)
+
+        // IPSpeed, FreeOpenVPN, VPN Jantit HTML scrapers
+        val ipSpeed = OpenSourceVpnProviders.parseIpSpeedHtml("""<tr><td>India Mumbai</td><td><a href="/files/in_mumbai.ovpn">DL</a></td></tr>""")
+        assertEquals(1, ipSpeed.size)
+        assertEquals("IN", ipSpeed.first().countryCode)
+
+        val freeOvpn = OpenSourceVpnProviders.parseFreeOpenVpnHtml("""<div>Username: <b>freeopenvpn</b> Password: <b>981234</b> <a href="ovpn.php?id=de1">Germany</a></div>""")
+        assertEquals(1, freeOvpn.size)
+        assertEquals("981234", freeOvpn.first().password)
+        assertEquals("DE", freeOvpn.first().countryCode)
+
+        val jantit = OpenSourceVpnProviders.parseVpnJantitHtml("""<div>Singapore <a href="/download-ovpn/sg-server.zip">Download</a></div>""")
+        assertEquals(1, jantit.size)
+        assertEquals("SG", jantit.first().countryCode)
+    }
+
+    @Test
+    fun `strict country lock rejects wrong country ips across 6 plus concurrent vms`() {
+        val in1 = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "103.1.1.1", 1080), "103.1.1.1", "IN", "India", "Mumbai", 45)
+        val in2 = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.HTTP, "103.2.2.2", 8080), "103.2.2.2", "IN", "India", "Delhi", 52)
+        val id1 = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "103.9.9.9", 1080), "103.9.9.9", "ID", "Indonesia", "Jakarta", 30)
+        val us1 = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.5", 1080), "198.51.100.5", "US", "United States", "NYC", 80)
+        val jp1 = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "203.0.113.8", 1080), "203.0.113.8", "JP", "Japan", "Tokyo", 40)
+
+        // Strict filter MUST exclude ID and US when IN is requested
+        val strictFiltered = VmProxyHealthService.rankAndFilterByCountry(
+            enriched = listOf(id1, us1, in1),
+            targetIso = "IN",
+            neededCount = 6,
+            strictCountryOnly = true
+        )
+        assertEquals(1, strictFiltered.size)
+        assertEquals("IN", strictFiltered.first().countryCode)
+
+        // 6 India VMs with only 2 verified IN nodes under strictCountryOnly=true MUST reuse IN nodes, NEVER ID or US!
+        val sixIndiaVms = (1L..6L).map { idx ->
+            VirtualDeviceEntity(id = idx, name = "IN VM $idx", personaCountry = "India", personaCity = "Mumbai")
+        }
+        val alloc6 = DroidSpaceViewModel.allocateProxiesForDevices(
+            devices = sixIndiaVms,
+            poolByCountry = mapOf("IN" to listOf(in1, in2), "*" to listOf(id1, us1)),
+            strictCountryOnly = true
+        )
+        assertEquals(6, alloc6.size)
+        assertTrue(alloc6.values.all { it != null && it.result.countryCode == "IN" })
+        assertFalse(alloc6[1L]!!.sharedCountryNode)
+        assertFalse(alloc6[2L]!!.sharedCountryNode)
+        assertTrue(alloc6[3L]!!.sharedCountryNode)
+
+        // If 0 IN nodes exist under strict lock, VMs stay null (Direct) instead of binding ID
+        val allocNone = DroidSpaceViewModel.allocateProxiesForDevices(
+            devices = sixIndiaVms.take(2),
+            poolByCountry = mapOf("IN" to emptyList(), "*" to listOf(id1, us1)),
+            strictCountryOnly = true
+        )
+        assertEquals(null, allocNone[1L])
+        assertEquals(null, allocNone[2L])
+
+        // Mixed-country batch aligns each VM strictly to its own persona country
+        val mixedVms = listOf(
+            VirtualDeviceEntity(id = 11L, name = "IN Node", personaCountry = "India"),
+            VirtualDeviceEntity(id = 12L, name = "US Node", personaCountry = "United States"),
+            VirtualDeviceEntity(id = 13L, name = "JP Node", personaCountry = "Japan")
+        )
+        val allocMixed = DroidSpaceViewModel.allocateProxiesForDevices(
+            devices = mixedVms,
+            poolByCountry = mapOf("IN" to listOf(in1), "US" to listOf(us1), "JP" to listOf(jp1)),
+            strictCountryOnly = true
+        )
+        assertEquals("IN", allocMixed[11L]?.result?.countryCode)
+        assertEquals("US", allocMixed[12L]?.result?.countryCode)
+        assertEquals("JP", allocMixed[13L]?.result?.countryCode)
+
+        // All 14 countries including UK -> GB isoAlpha2 and new JP/SG/DE/CA/FR/KR/NL resolve accurately
+        assertEquals(14, IdentityCountry.entries.size)
+        assertEquals("GB", IdentityCountry.UNITED_KINGDOM.isoAlpha2)
+        assertEquals("Asia/Tokyo", IdentityCountry.JAPAN.defaultTimeZoneId)
+        assertEquals("Asia/Singapore", IdentityCountry.SINGAPORE.defaultTimeZoneId)
+        assertEquals("Europe/Berlin", IdentityCountry.GERMANY.defaultTimeZoneId)
+    }
+
+    @Test
+    fun `remote proxy dns avoids local host lookup and early head shim locks whoer parity`() {
+        // Domain name returns synthetic 10.0.0.1 while keeping hostName intact for remote SOCKS5/HTTP DNS
+        val domainAddrs = VmProxyNetworkPool.buildUnresolvedDnsResult("abc123.dns.whoer.net")
+        assertEquals(1, domainAddrs.size)
+        assertEquals("abc123.dns.whoer.net", domainAddrs.first().hostName)
+        assertEquals("10.0.0.1", domainAddrs.first().hostAddress)
+
+        // IPv4 literal keeps real address
+        val ipAddrs = VmProxyNetworkPool.buildUnresolvedDnsResult("103.21.58.14")
+        assertEquals(1, ipAddrs.size)
+        assertEquals("103.21.58.14", ipAddrs.first().hostAddress)
+
+        // Early <head> shim injects India timezone, language, WebRTC, webdriver, and dns-prefetch-control
+        val inVm = VirtualDeviceEntity(
+            id = 21L,
+            name = "IN Profile",
+            personaCountry = "India",
+            personaCity = "Mumbai",
+            vpnEnabled = true,
+            vpnHost = "103.10.20.30",
+            vpnPort = 1080,
+            vpnProtocol = "SOCKS5",
+            browserSpoofEnabled = true
+        )
+        val rawHtml = "<!doctype html><html><head><title>Whoer</title></head><body></body></html>".toByteArray()
+        val patched = String(VmProxyNetworkPool.injectEarlyHeadShim(rawHtml, inVm))
+        assertTrue(patched.contains("x-dns-prefetch-control"))
+        assertTrue(patched.contains("Asia/Kolkata"))
+        assertTrue(patched.contains("en-IN"))
+        assertTrue(patched.contains("webdriver"))
+        assertTrue(patched.contains("doNotTrack"))
+        assertTrue(patched.contains("iceServers:[]"))
+        assertTrue(patched.contains("sendBeacon"))
+
+        // Full fingerprint shim preserves deduplicated languages matching Accept-Language and geolocation patch
+        val fullShim = buildFingerprintShimJs(
+            vm = inVm,
+            ver = VirtualAndroidVersion.ANDROID_14,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = buildUserAgent(inVm, VirtualAndroidVersion.ANDROID_14, VirtualBrowserEngine.CHROME),
+            desktopMode = false
+        )
+        assertTrue(fullShim.contains("\"en-IN\",\"en-US\",\"en\""))
+        assertTrue(fullShim.contains("__dsGeoTzPatched"))
+        assertTrue(fullShim.contains("__dsGeoLocPatched"))
+        assertTrue(fullShim.contains("'webdriver', () => false"))
+        assertTrue(fullShim.contains("'doNotTrack', () => null"))
+    }
+
+    @Test
+    fun `background proxy ping pool ranks lowest latency first and evicts dead nodes`() {
+        BackgroundProxyPingPool.clearForTests()
+        val slowIn = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.HTTP, "103.1.1.10", 8080), "103.1.1.10", "IN", "India", "Delhi", 420)
+        val fastIn = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "103.1.1.20", 1080), "103.1.1.20", "IN", "India", "Mumbai", 95)
+        val midIn = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.HTTPS, "103.1.1.30", 443), "103.1.1.30", "IN", "India", "Bengaluru", 180)
+        val usNode = VerifiedIpResult(true, ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.44", 1080), "198.51.100.44", "US", "United States", "NYC", 64)
+
+        BackgroundProxyPingPool.recordVerifiedNodes(listOf(slowIn, fastIn, midIn, usNode))
+
+        val inRanked = BackgroundProxyPingPool.getTopNodesForCountry("IN")
+        assertEquals(listOf("103.1.1.20", "103.1.1.30", "103.1.1.10"), inRanked.map { it.exitIp })
+        assertEquals(95, BackgroundProxyPingPool.state.value.bestPingByCountry["IN"])
+        assertEquals(64, BackgroundProxyPingPool.state.value.bestPingByCountry["US"])
+        assertEquals(4, BackgroundProxyPingPool.state.value.totalLiveNodes)
+
+        // Evicting fastest dead node immediately promotes next lowest ping
+        BackgroundProxyPingPool.evictNode("103.1.1.20", 1080)
+        val inAfterEvict = BackgroundProxyPingPool.getTopNodesForCountry("IN")
+        assertEquals(listOf("103.1.1.30", "103.1.1.10"), inAfterEvict.map { it.exitIp })
+        assertEquals(180, BackgroundProxyPingPool.state.value.bestPingByCountry["IN"])
+        BackgroundProxyPingPool.clearForTests()
+    }
+
+    @Test
+    fun `pure kotlin base64 decoder and auto cookie consent script work safely`() {
+        val sample = "DroidSpace VPN 2026!"
+        val encodedStd = java.util.Base64.getEncoder().encodeToString(sample.toByteArray())
+        val decodedStd = OpenSourceVpnProviders.decodeBase64Flexible(encodedStd)?.toString(Charsets.UTF_8)
+        assertEquals(sample, decodedStd)
+
+        val encodedUrlNoPad = java.util.Base64.getUrlEncoder().withoutPadding().encodeToString(sample.toByteArray())
+        val decodedUrl = OpenSourceVpnProviders.decodeBase64Flexible("  $encodedUrlNoPad\n ")?.toString(Charsets.UTF_8)
+        assertEquals(sample, decodedUrl)
+
+        assertEquals(null, OpenSourceVpnProviders.decodeBase64Flexible("   "))
+
+        val cookieJs = BrowserFormScripts.buildAutoAcceptCookiesJs()
+        assertTrue(cookieJs.contains("#onetrust-accept-btn-handler"))
+        assertTrue(cookieJs.contains("#CybotCookiebotDialogBodyLevelButtonLevelOptinAllowAll"))
+        assertTrue(cookieJs.contains("#didomi-notice-agree-button"))
+        assertTrue(cookieJs.contains(".fc-cta-consent"))
+        assertTrue(cookieJs.contains("uc-accept-all-button"))
+        assertTrue(cookieJs.contains("MutationObserver"))
+        assertTrue(cookieJs.contains("sign in"))
+        assertTrue(cookieJs.contains("reject|decline"))
     }
 }

@@ -58,6 +58,8 @@ import com.example.model.PlayStoreVersionPreset
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualIdentityCatalog
 import com.example.model.WallpaperOption
+import com.example.network.OpenSourceVpnProvider
+import com.example.ui.components.OpenSourceVpnControlPanel
 import com.example.ui.screens.SegmentedStorageBar
 import java.util.Locale
 import kotlin.math.roundToInt
@@ -71,7 +73,10 @@ fun VirtualSettingsApp(
     isDark: Boolean,
     onUpdateVm: (VirtualDeviceEntity) -> Unit,
     onClearCache: () -> Unit,
-    onOpenFullCustomizer: () -> Unit
+    onOpenFullCustomizer: () -> Unit,
+    onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
+    onDisconnectOpenVpn: () -> Unit = {},
+    onVpnBookPasswordChange: (String) -> Unit = {}
 ) {
     val bg = if (isDark) Color(0xFF0A101D) else Color(0xFFF4F7FB)
     val cardBg = if (isDark) Color(0xFF121C30) else Color.White
@@ -98,6 +103,19 @@ fun VirtualSettingsApp(
                     Text("Full Lab", style = MaterialTheme.typography.labelMedium)
                 }
             }
+        }
+
+        // Open-Source VPN & Private Network inside Virtual Android
+        item {
+            OpenSourceVpnControlPanel(
+                accent = accent,
+                isDark = isDark,
+                compact = false,
+                defaultCountryCode = "AUTO",
+                onConnectOpenVpn = onConnectOpenVpn,
+                onDisconnectOpenVpn = onDisconnectOpenVpn,
+                onVpnBookPasswordChange = onVpnBookPasswordChange
+            )
         }
 
         // Storage live customizer inside the Virtual Android

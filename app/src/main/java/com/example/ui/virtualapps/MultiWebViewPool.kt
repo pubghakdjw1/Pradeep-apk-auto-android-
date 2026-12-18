@@ -52,6 +52,7 @@ class WebViewSlotCallbacks {
     var suppressScrollUntilMs: Long = 0L
     var lastSpoofedUrl: String? = null
     var lastAudioGuardUrl: String? = null
+    var lastRequestedUrl: String? = null
     var onEmitSync: (MultiSyncCommand) -> Unit = {}
     var onPageLoaded: (String, String?) -> Unit = { _, _ -> }
     var onPageError: (String?) -> Unit = {}
@@ -193,6 +194,7 @@ class MultiWebViewPool {
             this.customUserAgent = customUa
             this.spoofScript = spoofScript
             this.customHeaders = headers
+            this.lastRequestedUrl = initialUrl
             this.isSyncSource = isSyncSource
             this.syncAllEnabled = syncAllEnabled
             this.onEmitSync = onEmitSync
@@ -281,8 +283,9 @@ class MultiWebViewPool {
         if (spoofScript.isNotEmpty()) {
             wv.evaluateJavascript(spoofScript, null)
         }
-        val currentUrl = wv.url
-        if (!currentUrl.isNullOrBlank() && currentUrl.startsWith("http")) {
+        val currentUrl = wv.url?.takeIf { it.startsWith("http") }
+            ?: slot.callbacks.lastRequestedUrl?.takeIf { it.startsWith("http") }
+        if (!currentUrl.isNullOrBlank()) {
             wv.loadUrl(currentUrl, headers)
         }
     }
@@ -471,10 +474,12 @@ fun createConfiguredWebView(
                         }
                         val quotedId = JSONObject.quote(requestId)
                         post {
-                            evaluateJavascript(
-                                "window.__dsResolveProxyHttp && window.__dsResolveProxyHttp($quotedId, $payloadJson);",
-                                null
-                            )
+                            runCatching {
+                                evaluateJavascript(
+                                    "window.__dsResolveProxyHttp && window.__dsResolveProxyHttp($quotedId, $payloadJson);",
+                                    null
+                                )
+                            }
                         }
                     }
                 }
@@ -607,6 +612,9 @@ fun createConfiguredWebView(
 
             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
                 cb.onTunnelError(null)
+                if (!url.isNullOrBlank() && url.startsWith("http")) {
+                    cb.lastRequestedUrl = url
+                }
                 cb.lastSpoofedUrl = url
                 cb.lastAudioGuardUrl = url
                 view?.evaluateJavascript(buildAudioStreamGuardJs(cb.allowAudio), null)
@@ -614,6 +622,7 @@ fun createConfiguredWebView(
                     view?.evaluateJavascript(cb.spoofScript, null)
                 }
                 view?.evaluateJavascript(BrowserFormScripts.buildFormObserverJs(), null)
+                view?.evaluateJavascript(BrowserFormScripts.buildAutoAcceptCookiesJs(), null)
             }
 
             override fun onPageFinished(view: WebView?, url: String?) {
@@ -622,6 +631,7 @@ fun createConfiguredWebView(
                     view?.evaluateJavascript(cb.spoofScript, null)
                 }
                 view?.evaluateJavascript(BrowserFormScripts.buildFormObserverJs(), null)
+                view?.evaluateJavascript(BrowserFormScripts.buildAutoAcceptCookiesJs(), null)
                 if (!cb.allowAudio) {
                     view?.evaluateJavascript(
                         "window.__dsSyncAudioPolicy && window.__dsSyncAudioPolicy(false);",
