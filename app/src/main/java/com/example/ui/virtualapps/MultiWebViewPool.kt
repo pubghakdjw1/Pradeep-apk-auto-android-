@@ -30,13 +30,19 @@ import com.example.model.ResolutionPreset
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.LiveExitGeoRegistry
+import com.example.network.LiveVmProxyEndpointRegistry
+import com.example.network.SystemVpnStateHolder
 import com.example.network.VmProxyNetworkPool
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
 import org.json.JSONObject
 import org.json.JSONTokener
 import kotlin.math.abs
+
+private val sharedBridgeHttpScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
 
 class WebViewSlotCallbacks {
     var vm: VirtualDeviceEntity? = null
@@ -101,6 +107,7 @@ class MultiWebViewPool {
         onRenderProcessCrashed: () -> Unit = {},
         onTunnelError: (String?) -> Unit = {}
     ): WebView {
+        runCatching { VmProxyNetworkPool.syncHostChromeVersion(WebSettings.getDefaultUserAgent(context)) }
         val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
         val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
         val customUa = if (!vm.browserSpoofEnabled && !desktopMode) null else buildUserAgent(vm, androidVer, engine, desktopMode)
@@ -160,20 +167,23 @@ class MultiWebViewPool {
             if (allowAudio) {
                 wv.onResume()
             }
-            wv.evaluateJavascript(buildAudioStreamGuardJs(allowAudio), null)
+            runCatching { wv.evaluateJavascript(buildAudioStreamGuardJs(allowAudio), null) }
             lastPowerStates[key] = Triple(tabId, false, allowAudio)
             if (existing.lastVmSignature != signature) {
+                val hardChanged = shouldHardReloadWebView(existing.lastVmSignature, signature)
                 existing.lastVmSignature = signature
                 wv.settings.userAgentString = customUa
                 wv.settings.useWideViewPort = desktopMode
                 wv.settings.loadWithOverviewMode = desktopMode
-                wv.clearCache(true)
                 if (spoofScript.isNotEmpty()) {
-                    wv.evaluateJavascript(spoofScript, null)
+                    runCatching { wv.evaluateJavascript(spoofScript, null) }
                 }
-                val urlToReload = wv.url ?: initialUrl
-                if (urlToReload.startsWith("http")) {
-                    wv.loadUrl(urlToReload, headers)
+                if (hardChanged) {
+                    runCatching { wv.clearCache(true) }
+                    val urlToReload = wv.url ?: initialUrl
+                    if (urlToReload.startsWith("http")) {
+                        wv.loadUrl(urlToReload, headers)
+                    }
                 }
             }
             return wv
@@ -267,6 +277,7 @@ class MultiWebViewPool {
             buildBrowserClientHints(vm, androidVer, engine, desktopMode)
         }
 
+        val hardChanged = shouldHardReloadWebView(slot.lastVmSignature, signature)
         slot.lastVmSignature = signature
         slot.callbacks.apply {
             this.vm = vm
@@ -276,17 +287,22 @@ class MultiWebViewPool {
             this.customHeaders = headers
         }
         val wv = slot.webView
+        if (destroyedViews.contains(wv)) return
         wv.settings.userAgentString = customUa
         wv.settings.useWideViewPort = desktopMode
         wv.settings.loadWithOverviewMode = desktopMode
-        wv.clearCache(true)
         if (spoofScript.isNotEmpty()) {
-            wv.evaluateJavascript(spoofScript, null)
+            runCatching { wv.evaluateJavascript(spoofScript, null) }
         }
-        val currentUrl = wv.url?.takeIf { it.startsWith("http") }
-            ?: slot.callbacks.lastRequestedUrl?.takeIf { it.startsWith("http") }
-        if (!currentUrl.isNullOrBlank()) {
-            wv.loadUrl(currentUrl, headers)
+        // Only wipe cache & reload if device identity, engine, mode, VPN toggle, or effective country/TZ changed.
+        // Same-country proxy failover updates callbacks silently so active sessions never reset or reload!
+        if (hardChanged) {
+            runCatching { wv.clearCache(true) }
+            val currentUrl = wv.url?.takeIf { it.startsWith("http") }
+                ?: slot.callbacks.lastRequestedUrl?.takeIf { it.startsWith("http") }
+            if (!currentUrl.isNullOrBlank()) {
+                wv.loadUrl(currentUrl, headers)
+            }
         }
     }
 
@@ -424,7 +440,8 @@ fun createConfiguredWebView(
         settings.setGeolocationEnabled(true)
         settings.javaScriptCanOpenWindowsAutomatically = true
         settings.setSupportMultipleWindows(true)
-        settings.mixedContentMode = WebSettings.MIXED_CONTENT_COMPATIBILITY_MODE
+        // Allow HTTP DNS leak test endpoints inside HTTPS diagnostic sites (e.g. whoer.net) so DNS resolves cleanly
+        settings.mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
         settings.allowFileAccess = false
         settings.allowContentAccess = false
         settings.mediaPlaybackRequiresUserGesture = true
@@ -435,6 +452,9 @@ fun createConfiguredWebView(
         settings.useWideViewPort = cb.desktopMode
         settings.loadWithOverviewMode = cb.desktopMode
         settings.cacheMode = WebSettings.LOAD_DEFAULT
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            runCatching { settings.safeBrowsingEnabled = false }
+        }
         settings.userAgentString = cb.customUserAgent
 
         addJavascriptInterface(
@@ -452,24 +472,32 @@ fun createConfiguredWebView(
                     cb.onFormSubmit(selector)
                 },
                 onProxyHttpRequest = { requestId, reqUrl, reqMethod, headersJson, bodyText ->
-                    val targetVm = cb.vm
+                    val rawVm = cb.vm
+                    val targetVm = rawVm?.let { LiveVmProxyEndpointRegistry.resolveEffectiveVm(it) }
                     val ua = cb.customUserAgent
                     val hints = cb.customHeaders
-                    CoroutineScope(Dispatchers.IO).launch {
-                        val payloadJson = if (targetVm != null && targetVm.hasActiveVpnRoute) {
-                            VmProxyNetworkPool.executeBridgeHttp(
-                                vm = targetVm,
-                                url = reqUrl,
-                                method = reqMethod,
-                                headersJson = headersJson,
-                                bodyText = bodyText,
-                                customUserAgent = ua,
-                                customClientHints = hints
-                            )
-                        } else {
+                    sharedBridgeHttpScope.launch {
+                        val payloadJson = runCatching {
+                            if (targetVm != null && targetVm.hasActiveVpnRoute) {
+                                VmProxyNetworkPool.executeBridgeHttp(
+                                    vm = targetVm,
+                                    url = reqUrl,
+                                    method = reqMethod,
+                                    headersJson = headersJson,
+                                    bodyText = bodyText,
+                                    customUserAgent = ua,
+                                    customClientHints = hints
+                                )
+                            } else {
+                                JSONObject()
+                                    .put("status", 0)
+                                    .put("error", "No active VM VPN route")
+                                    .toString()
+                            }
+                        }.getOrElse { err ->
                             JSONObject()
                                 .put("status", 0)
-                                .put("error", "No active VM VPN route")
+                                .put("error", err.message ?: "Bridge request failed")
                                 .toString()
                         }
                         val quotedId = JSONObject.quote(requestId)
@@ -561,14 +589,21 @@ fun createConfiguredWebView(
                 view: WebView?,
                 request: WebResourceRequest?
             ): WebResourceResponse? {
-                val currentVm = cb.vm ?: return null
-                if (!currentVm.hasActiveVpnRoute || request == null) return null
-                return VmProxyNetworkPool.interceptWebViewRequest(
-                    vm = currentVm,
-                    request = request,
-                    customUserAgent = cb.customUserAgent,
-                    customClientHints = cb.customHeaders
-                )
+                val rawVm = cb.vm ?: return null
+                if (request == null || !rawVm.hasActiveVpnRoute) {
+                    return null
+                }
+                val currentVm = LiveVmProxyEndpointRegistry.resolveEffectiveVm(rawVm)
+                return runCatching {
+                    VmProxyNetworkPool.interceptWebViewRequest(
+                        vm = currentVm,
+                        request = request,
+                        customUserAgent = cb.customUserAgent,
+                        customClientHints = cb.customHeaders,
+                        engine = cb.engine,
+                        desktopMode = cb.desktopMode
+                    )
+                }.getOrNull()
             }
 
             override fun shouldOverrideUrlLoading(view: WebView?, request: WebResourceRequest?): Boolean {
@@ -825,8 +860,13 @@ fun buildBrowserClientHints(
     desktopMode: Boolean = false
 ): Map<String, String> {
     val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
+    if (engine == VirtualBrowserEngine.FIREFOX) {
+        return mapOf("Accept-Language" to geo.acceptLanguageHeader)
+    }
+    val chromeMajor = VmProxyNetworkPool.effectiveChromeMajor(engine)
+    val brandMajor = if (engine == VirtualBrowserEngine.CHROME) chromeMajor else engine.majorVersion.substringBefore('.')
     return mapOf(
-        "Sec-CH-UA" to "\"${engine.uaBrandName}\";v=\"${engine.majorVersion.substringBefore('.')}\", \"Chromium\";v=\"131\"",
+        "Sec-CH-UA" to "\"Not A(Brand\";v=\"99\", \"${engine.uaBrandName}\";v=\"$brandMajor\", \"Chromium\";v=\"$chromeMajor\"",
         "Sec-CH-UA-Mobile" to if (desktopMode) "?0" else "?1",
         "Sec-CH-UA-Platform" to if (desktopMode) "\"Linux\"" else "\"Android\"",
         "Sec-CH-UA-Platform-Version" to if (desktopMode) "\"6.6.0\"" else "\"${androidVer.versionNumber}\"",
@@ -835,12 +875,33 @@ fun buildBrowserClientHints(
     )
 }
 
+private const val VM_SIG_SOFT_DELIM = "||SOFT||"
+
+internal fun shouldHardReloadWebView(previousSig: String, nextSig: String): Boolean {
+    if (previousSig.isBlank() || nextSig.isBlank()) return false
+    val prevHard = previousSig.substringBefore(VM_SIG_SOFT_DELIM)
+    val nextHard = nextSig.substringBefore(VM_SIG_SOFT_DELIM)
+    return prevHard != nextHard
+}
+
 fun vmFingerprintSignature(
     vm: VirtualDeviceEntity,
     engine: VirtualBrowserEngine,
     desktopMode: Boolean = false
-): String =
-    "${vm.id}_${vm.androidVersionApi}_${vm.deviceModelCode}_${vm.manufacturer}_${vm.dpiScale}_${vm.ramGb}_${vm.cpuCores}_${vm.resolutionKey}_${vm.browserSpoofEnabled}_${engine.name}_${vm.personaCountry}_${vm.personaCity}_${desktopMode}_${vm.vpnEnabled}_${vm.vpnProtocol}_${vm.vpnHost}_${vm.vpnPort}_${vm.vpnUsername}"
+): String {
+    val liveGeo = if (vm.hasActiveVpnRoute) LiveExitGeoRegistry.getForVm(vm.id, vm.vpnExitIp) else null
+    val sysVpn = if (!vm.hasActiveVpnRoute) SystemVpnStateHolder.state.value else null
+    val sysSig = if (sysVpn != null && sysVpn.isConnected) {
+        "${sysVpn.phase.name}_${sysVpn.exitIp}_${sysVpn.countryCode}_${sysVpn.timeZoneId}"
+    } else {
+        "nosys"
+    }
+    // Hard part: changing ANY of these (device, browser, country, TZ, VPN on/off, system VPN) reloads the tab.
+    val hardPart = "${vm.id}_${vm.androidVersionApi}_${vm.deviceModelCode}_${vm.manufacturer}_${vm.dpiScale}_${vm.ramGb}_${vm.cpuCores}_${vm.resolutionKey}_${vm.browserSpoofEnabled}_${engine.name}_${vm.personaCountry}_${vm.personaCity}_${desktopMode}_${vm.vpnEnabled}_${vm.vpnExitCountry}_${liveGeo?.countryCode.orEmpty()}_${liveGeo?.timeZoneId.orEmpty()}_$sysSig"
+    // Soft part: rotating proxy host/port/IP inside the SAME country updates routing silently without reloading!
+    val softPart = "${vm.vpnProtocol}_${vm.vpnHost}_${vm.vpnPort}_${vm.vpnUsername}_${vm.vpnExitIp}"
+    return "$hardPart$VM_SIG_SOFT_DELIM$softPart"
+}
 
 internal fun buildAudioStreamGuardJs(allowAudio: Boolean): String {
     val allowStr = if (allowAudio) "true" else "false"

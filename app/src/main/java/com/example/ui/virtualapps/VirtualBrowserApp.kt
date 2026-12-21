@@ -92,14 +92,17 @@ import com.example.model.SyncInputMode
 import com.example.model.VirtualAndroidVersion
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.LiveExitGeoRegistry
 import com.example.network.SystemVpnPhase
 import com.example.network.SystemVpnStateHolder
 import com.example.network.VmProxyHealthService
+import com.example.network.VmProxyNetworkPool
 import com.example.viewmodel.BrowserTabState
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.flow.SharedFlow
 import kotlinx.coroutines.launch
+import org.json.JSONObject
 import java.net.URLEncoder
 import kotlin.math.roundToInt
 
@@ -187,12 +190,27 @@ fun VirtualBrowserApp(
     var showCountryDialog by remember { mutableStateOf(false) }
     var showCredentialsDialog by remember { mutableStateOf(false) }
 
+    val liveExitGeoVersion by LiveExitGeoRegistry.version.collectAsStateWithLifecycle()
+    val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
+
     val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
     val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
-    val currentCountry = IdentityCountry.fromNameOrCode(vm.personaCountry)
-    val geo = remember(vm.id, vm.personaCountry, vm.personaCity) {
+    val geo = remember(
+        vm.id,
+        vm.personaCountry,
+        vm.personaCity,
+        vm.vpnEnabled,
+        vm.vpnExitIp,
+        vm.vpnExitCountry,
+        liveExitGeoVersion,
+        systemVpnState.phase,
+        systemVpnState.exitIp,
+        systemVpnState.countryCode,
+        systemVpnState.timeZoneId
+    ) {
         VirtualIdentityCatalog.resolveGeoTimezone(vm)
     }
+    val currentCountry = geo.country
     val customUserAgent = remember(
         vm.androidVersionApi,
         vm.deviceModelCode,
@@ -203,12 +221,29 @@ fun VirtualBrowserApp(
     ) {
         if (!vm.browserSpoofEnabled && !desktopMode) null else buildUserAgent(vm, androidVer, engine, desktopMode)
     }
-    val customHeaders = remember(vm, androidVer, engine, desktopMode) {
+    val customHeaders = remember(
+        vm,
+        androidVer,
+        engine,
+        desktopMode,
+        liveExitGeoVersion,
+        systemVpnState.phase,
+        systemVpnState.exitIp,
+        systemVpnState.timeZoneId
+    ) {
         if (!vm.browserSpoofEnabled && !desktopMode) emptyMap()
         else buildBrowserClientHints(vm, androidVer, engine, desktopMode)
     }
 
-    LaunchedEffect(vm, engine, desktopMode) {
+    LaunchedEffect(
+        vm,
+        engine,
+        desktopMode,
+        liveExitGeoVersion,
+        systemVpnState.phase,
+        systemVpnState.exitIp,
+        systemVpnState.timeZoneId
+    ) {
         if (!vm.hasActiveVpnRoute && vpnTunnelError != null) {
             vpnTunnelError = null
         }
@@ -624,7 +659,7 @@ fun VirtualBrowserApp(
                         ) {
                             Icon(Icons.Default.Public, contentDescription = "Select Country", tint = Color(0xFF38BDF8), modifier = Modifier.size(13.dp))
                             Text(
-                                text = "${currentCountry.code} · ${geo.gmtLabel}",
+                                text = "${geo.countryDisplayCode} · ${geo.gmtLabel}",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.Bold,
                                 color = Color(0xFF38BDF8)
@@ -1313,26 +1348,27 @@ fun buildUserAgent(
     engine: VirtualBrowserEngine,
     desktopMode: Boolean = false
 ): String {
+    val chromeVer = VmProxyNetworkPool.effectiveChromeVersion(engine)
     if (desktopMode) {
         return when (engine) {
             VirtualBrowserEngine.FIREFOX ->
                 "Mozilla/5.0 (X11; Linux x86_64; rv:${engine.majorVersion}) Gecko/20100101 Firefox/${engine.majorVersion}"
             VirtualBrowserEngine.BRAVE ->
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36 Brave/${engine.majorVersion}"
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36 Brave/${engine.majorVersion}"
             else ->
-                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${engine.majorVersion} Safari/537.36"
+                "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Safari/537.36"
         }
     }
     val model = vm.deviceModelCode.ifBlank { vm.deviceModel }
     return when (engine) {
         VirtualBrowserEngine.CHROME ->
-            "Mozilla/5.0 (Linux; Android ${ver.versionNumber}; $model Build/${vm.buildNumber}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/${engine.majorVersion} Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android ${ver.versionNumber}; $model Build/${vm.buildNumber}) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Mobile Safari/537.36"
         VirtualBrowserEngine.SAMSUNG ->
-            "Mozilla/5.0 (Linux; Android ${ver.versionNumber}; $model) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/125.0.6422.165 Mobile Safari/537.36"
+            "Mozilla/5.0 (Linux; Android ${ver.versionNumber}; $model) AppleWebKit/537.36 (KHTML, like Gecko) SamsungBrowser/27.0 Chrome/$chromeVer Mobile Safari/537.36"
         VirtualBrowserEngine.FIREFOX ->
             "Mozilla/5.0 (Android ${ver.versionNumber}; Mobile; rv:${engine.majorVersion}) Gecko/${engine.majorVersion} Firefox/${engine.majorVersion}"
         VirtualBrowserEngine.BRAVE ->
-            "Mozilla/5.0 (Linux; Android ${ver.versionNumber}; $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36 Brave/${engine.majorVersion}"
+            "Mozilla/5.0 (Linux; Android ${ver.versionNumber}; $model) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/$chromeVer Mobile Safari/537.36 Brave/${engine.majorVersion}"
     }
 }
 
@@ -1356,9 +1392,11 @@ internal fun buildFingerprintShimJs(
     val geo = VirtualIdentityCatalog.resolveGeoTimezone(vm)
     val jsTimezoneOffset = -geo.utcOffsetMinutes
     val safeUa = ua.replace("\"", "\\\"")
+    val safeAppVer = safeUa.removePrefix("Mozilla/")
     val safeModel = vm.deviceModelCode.ifBlank { vm.deviceModel }.replace("\"", "\\\"")
-    val safeGpuVendor = vm.gpuVendor.replace("\"", "\\\"")
-    val safeGpuRenderer = vm.gpuRenderer.replace("\"", "\\\"")
+    val (effGpuVendor, effGpuRenderer) = VmProxyNetworkPool.resolveEffectiveWebGl(vm, desktopMode)
+    val safeGpuVendor = effGpuVendor.replace("\"", "\\\"")
+    val safeGpuRenderer = effGpuRenderer.replace("\"", "\\\"")
     val safeTz = geo.timeZoneId.replace("\"", "\\\"")
     val safeLocale = geo.jsLocaleTag.replace("\"", "\\\"")
     val langArrayJson = geo.acceptLanguageHeader
@@ -1371,12 +1409,50 @@ internal fun buildFingerprintShimJs(
     val safeGmsVer = vm.gmsVersionName.replace("\"", "\\\"")
     val safeStoreVer = vm.playStoreVersion.replace("\"", "\\\"")
     val safeGsfId = vm.gsfId.replace("\"", "\\\"")
-    val major = engine.majorVersion.substringBefore('.')
+    val chromeFull = VmProxyNetworkPool.effectiveChromeVersion(engine)
+    val chromeMajor = VmProxyNetworkPool.effectiveChromeMajor(engine)
+    val major = if (engine == VirtualBrowserEngine.CHROME) chromeMajor else engine.majorVersion.substringBefore('.')
+    val uaFullVer = if (engine == VirtualBrowserEngine.CHROME) chromeFull else engine.majorVersion
+    val navPlatform = if (desktopMode) "Linux x86_64" else "Linux armv8l"
     val vmNoiseSeed = ((vm.id.coerceAtLeast(1L) * 37L) % 97L + 3L).toInt()
     val batteryLevelFrac = (vm.batteryLevel.coerceIn(5, 100) / 100.0)
     val isChargingBool = if (vm.isCharging) "true" else "false"
     val downlinkMbps = String.format(java.util.Locale.US, "%.1f", 18.0 + ((vm.id % 9) * 3.5))
     val rttMs = 35 + ((vm.id % 6) * 8)
+
+    val workerPreamble = "(function(){try{var defW=function(o,p,g){try{Object.defineProperty(o,p,{get:g,configurable:true});}catch(e){}};if(self.navigator){defW(self.navigator,'language',function(){return \"$safeLocale\";});defW(self.navigator,'languages',function(){return [$langArrayJson];});defW(self.navigator,'userAgent',function(){return \"$safeUa\";});defW(self.navigator,'appVersion',function(){return \"$safeAppVer\";});defW(self.navigator,'platform',function(){return \"$navPlatform\";});defW(self.navigator,'hardwareConcurrency',function(){return ${vm.cpuCores};});defW(self.navigator,'deviceMemory',function(){return $deviceMem;});defW(self.navigator,'webdriver',function(){return false;});}if(self.Date&&self.Intl&&self.Intl.DateTimeFormat){var tz=\"$safeTz\",loc=\"$safeLocale\",defOff=${geo.utcOffsetMinutes};var OrigWDTF=self.Intl.DateTimeFormat;var calcW=function(d,t){try{var s=Math.floor(d.getTime()/1000)*1000;if(isNaN(s))return defOff;var dtf=new OrigWDTF('en-US',{timeZone:t,year:'numeric',month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hourCycle:'h23'});var o={};dtf.formatToParts(s).forEach(function(x){o[x.type]=x.value;});var h=o.hour==='24'?0:Number(o.hour);return Math.round((self.Date.UTC(Number(o.year),Number(o.month)-1,Number(o.day),h,Number(o.minute),Number(o.second))-s)/60000);}catch(e){return defOff;}};self.Date.prototype.getTimezoneOffset=function(){return isNaN(this.getTime())?NaN:-calcW(this,tz);};var PW=function(l,op){var nl=(l!==undefined&&l!==null&&l!==''&&!(Array.isArray(l)&&l.length===0))?l:loc;var no=Object.assign({},op||{});if(!no.timeZone)no.timeZone=tz;try{return new OrigWDTF(nl,no);}catch(e){return new OrigWDTF('en-US',no);}};PW.prototype=OrigWDTF.prototype;if(OrigWDTF.supportedLocalesOf)PW.supportedLocalesOf=OrigWDTF.supportedLocalesOf.bind(OrigWDTF);self.Intl.DateTimeFormat=PW;}}catch(e){}})();"
+    val escapedWorkerPreamble = VmProxyNetworkPool.quoteJsString(workerPreamble)
+
+    val isFirefox = engine == VirtualBrowserEngine.FIREFOX
+    val uaDataShim = if (isFirefox) {
+        "def(w.navigator, 'userAgentData', () => undefined);"
+    } else {
+        """
+            const uaDataObj = {
+                brands: [
+                    { brand: "Not A(Brand", version: "99" },
+                    { brand: "${engine.uaBrandName}", version: "$major" },
+                    { brand: "Chromium", version: "$chromeMajor" }
+                ],
+                mobile: ${!desktopMode},
+                platform: "${if (desktopMode) "Linux" else "Android"}",
+                getHighEntropyValues: function(hints) {
+                    return Promise.resolve({
+                        brands: this.brands,
+                        mobile: ${!desktopMode},
+                        platform: "${if (desktopMode) "Linux" else "Android"}",
+                        platformVersion: "${if (desktopMode) "6.6.0" else ver.versionNumber}",
+                        model: "${if (desktopMode) "" else safeModel}",
+                        architecture: "${if (desktopMode) "x86" else "arm"}",
+                        bitness: "64",
+                        uaFullVersion: "$uaFullVer"
+                    });
+                },
+                toJSON: function() { return { brands: this.brands, mobile: ${!desktopMode}, platform: "${if (desktopMode) "Linux" else "Android"}" }; }
+            };
+            def(w.navigator, 'userAgentData', () => uaDataObj);
+        """.trimIndent()
+    }
 
     return """
         (function() {
@@ -1386,16 +1462,14 @@ internal fun buildFingerprintShimJs(
                         Object.defineProperty(obj, prop, { get: getter, configurable: true });
                     } catch(e) {}
                 };
-                window.__dsVmStoragePrefix = "ds_vm_${vm.id}::";
-                window.__dsNoiseSeed = $vmNoiseSeed;
-                window.__dsGmsConfig = {
+                const sharedGms = {
                     enabled: ${vm.gmsEnabled},
                     gmsVersionName: "$safeGmsVer",
                     gmsVersionCode: ${vm.gmsVersionCode},
                     playStoreVersion: "$safeStoreVer",
                     gsfId: "$safeGsfId"
                 };
-                window.__dsGeoConfig = {
+                const sharedGeo = {
                     tz: "$safeTz",
                     offsetMin: ${geo.utcOffsetMinutes},
                     jsOffsetMin: $jsTimezoneOffset,
@@ -1405,412 +1479,555 @@ internal fun buildFingerprintShimJs(
                     lng: ${geo.longitude},
                     accuracy: 16.0
                 };
-                window.__dsBatteryConfig = {
+                const sharedBattery = {
                     charging: $isChargingBool,
                     chargingTime: ${if (vm.isCharging) 1800 else "Infinity"},
                     dischargingTime: ${if (vm.isCharging) "Infinity" else 14400},
                     level: $batteryLevelFrac
                 };
-                def(navigator, 'userAgent', () => "$safeUa");
-                def(navigator, 'appVersion', () => "${safeUa.removePrefix("Mozilla/")}");
-                def(navigator, 'platform', () => "${if (desktopMode) "Linux x86_64" else "Linux armv81"}");
-                def(navigator, 'hardwareConcurrency', () => ${vm.cpuCores});
-                def(navigator, 'deviceMemory', () => $deviceMem);
-                def(navigator, 'maxTouchPoints', () => ${if (desktopMode) 0 else 5});
-                def(navigator, 'vendor', () => "${if (engine == VirtualBrowserEngine.FIREFOX) "" else "Google Inc."}");
-                def(navigator, 'language', () => window.__dsGeoConfig.locale);
-                def(navigator, 'languages', () => window.__dsGeoConfig.languages.slice());
-                def(navigator, 'webdriver', () => false);
-                def(navigator, 'doNotTrack', () => null);
-                const uaDataObj = {
-                    brands: [
-                        { brand: "Not A(Brand", version: "99" },
-                        { brand: "${engine.uaBrandName}", version: "$major" },
-                        { brand: "Chromium", version: "131" }
-                    ],
-                    mobile: ${!desktopMode},
-                    platform: "${if (desktopMode) "Linux" else "Android"}",
-                    getHighEntropyValues: function(hints) {
-                        return Promise.resolve({
-                            brands: this.brands,
-                            mobile: ${!desktopMode},
-                            platform: "${if (desktopMode) "Linux" else "Android"}",
-                            platformVersion: "${if (desktopMode) "6.6.0" else ver.versionNumber}",
-                            model: "${if (desktopMode) "" else safeModel}",
-                            architecture: "${if (desktopMode) "x86" else "arm"}",
-                            bitness: "64",
-                            uaFullVersion: "${engine.majorVersion}"
-                        });
-                    },
-                    toJSON: function() { return { brands: this.brands, mobile: ${!desktopMode}, platform: "${if (desktopMode) "Linux" else "Android"}" }; }
-                };
-                def(navigator, 'userAgentData', () => uaDataObj);
-                def(navigator, 'connection', () => ({
-                    effectiveType: '4g',
-                    type: 'wifi',
-                    downlink: $downlinkMbps,
-                    rtt: $rttMs,
-                    saveData: false
-                }));
-                if (typeof navigator.getBattery === 'function' || !('getBattery' in navigator)) {
-                    navigator.getBattery = function() {
-                        const b = window.__dsBatteryConfig || { charging: false, chargingTime: Infinity, dischargingTime: 14400, level: 0.85 };
-                        return Promise.resolve({
-                            charging: b.charging,
-                            chargingTime: b.chargingTime,
-                            dischargingTime: b.dischargingTime,
-                            level: b.level,
-                            onchargingchange: null,
-                            onlevelchange: null,
-                            addEventListener: function() {},
-                            removeEventListener: function() {}
-                        });
-                    };
-                }
-                def(window, 'devicePixelRatio', () => $dpr);
-                def(screen, 'width', () => $cssWidth);
-                def(screen, 'height', () => $cssHeight);
-                def(screen, 'availWidth', () => $cssWidth);
-                def(screen, 'availHeight', () => $cssHeight);
-                def(screen, 'colorDepth', () => 24);
-                def(screen, 'pixelDepth', () => 24);
 
-                // Per-VM Partitioned localStorage / sessionStorage namespace
-                if (!window.__dsStoragePatched && window.Storage && window.Storage.prototype) {
-                    window.__dsStoragePatched = true;
-                    const SP = window.Storage.prototype;
-                    const origGet = SP.getItem;
-                    const origSet = SP.setItem;
-                    const origRemove = SP.removeItem;
-                    const origClear = SP.clear;
-                    const origKey = SP.key;
+                const patchWindowRuntime = function(w) {
+                    try {
+                        if (!w || !w.navigator) return;
+                        w.__dsVmStoragePrefix = "ds_vm_${vm.id}::";
+                        w.__dsNoiseSeed = $vmNoiseSeed;
+                        w.__dsGmsConfig = sharedGms;
+                        w.__dsGeoConfig = sharedGeo;
+                        w.__dsBatteryConfig = sharedBattery;
+                        w.__dsGpuVendor = "$safeGpuVendor";
+                        w.__dsGpuRenderer = "$safeGpuRenderer";
 
-                    const getPrefix = () => window.__dsVmStoragePrefix || "ds_vm_1::";
-                    const pKey = (k) => {
-                        const ks = String(k);
-                        const pref = getPrefix();
-                        return ks.startsWith(pref) ? ks : (pref + ks);
-                    };
-
-                    SP.getItem = function(k) {
-                        const raw = origGet.call(this, pKey(k));
-                        return raw !== null ? raw : origGet.call(this, k);
-                    };
-                    SP.setItem = function(k, v) {
-                        return origSet.call(this, pKey(k), String(v));
-                    };
-                    SP.removeItem = function(k) {
-                        origRemove.call(this, pKey(k));
-                        origRemove.call(this, k);
-                    };
-                    SP.clear = function() {
-                        try {
-                            const pref = getPrefix();
-                            const toDel = [];
-                            for (let i = 0; i < this.length; i++) {
-                                const name = origKey.call(this, i);
-                                if (name && name.startsWith(pref)) toDel.push(name);
-                            }
-                            toDel.forEach((n) => origRemove.call(this, n));
-                        } catch(e) { origClear.call(this); }
-                    };
-                    window.__dsWipeVmStorage = () => {
-                        try { window.localStorage.clear(); } catch(e) {}
-                        try { window.sessionStorage.clear(); } catch(e) {}
-                    };
-                }
-
-                // Deterministic Canvas + AudioContext Micro-Noise & WebRTC Leak Guard
-                if (!window.__dsAntiDetectPatched) {
-                    window.__dsAntiDetectPatched = true;
-
-                    if (window.CanvasRenderingContext2D && CanvasRenderingContext2D.prototype.getImageData) {
-                        const origGetImage = CanvasRenderingContext2D.prototype.getImageData;
-                        CanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh) {
-                            const img = origGetImage.apply(this, arguments);
-                            try {
-                                if (img && img.data && img.data.length >= 4) {
-                                    const s = (window.__dsNoiseSeed || 7) % 3;
-                                    img.data[0] = (img.data[0] ^ s) & 0xFF;
-                                }
-                            } catch(e) {}
-                            return img;
-                        };
-                    }
-                    if (window.HTMLCanvasElement && HTMLCanvasElement.prototype.toDataURL) {
-                        const origToDataUrl = HTMLCanvasElement.prototype.toDataURL;
-                        HTMLCanvasElement.prototype.toDataURL = function() {
-                            try {
-                                const ctx = this.getContext && this.getContext('2d');
-                                if (ctx && this.width > 0 && this.width <= 512 && this.height > 0 && this.height <= 512) {
-                                    const px = ctx.getImageData(0, 0, 1, 1);
-                                    const shift = ((window.__dsNoiseSeed || 5) % 2) === 0 ? 1 : -1;
-                                    px.data[3] = Math.max(0, Math.min(255, px.data[3] + shift));
-                                    ctx.putImageData(px, 0, 0);
-                                }
-                            } catch(e) {}
-                            return origToDataUrl.apply(this, arguments);
-                        };
-                    }
-
-                    if (window.AudioBuffer && AudioBuffer.prototype.getChannelData) {
-                        const origChan = AudioBuffer.prototype.getChannelData;
-                        AudioBuffer.prototype.getChannelData = function(channel) {
-                            const arr = origChan.apply(this, arguments);
-                            try {
-                                if (arr && arr.length > 0 && !arr.__dsJit) {
-                                    arr[0] = arr[0] + (((window.__dsNoiseSeed || 5) % 10) * 1e-7);
-                                    arr.__dsJit = true;
-                                }
-                            } catch(e) {}
-                            return arr;
-                        };
-                    }
-
-                    const patchRtcCtor = (origRTC) => {
-                        if (!origRTC || origRTC.__dsWrapped) return origRTC;
-                        if (origRTC.prototype && origRTC.prototype.setConfiguration && !origRTC.prototype.setConfiguration.__dsWrapped) {
-                            const origSetCfg = origRTC.prototype.setConfiguration;
-                            const safeSetCfg = function(cfg) {
-                                const sc = Object.assign({}, cfg || {});
-                                sc.iceTransportPolicy = 'relay';
-                                sc.iceServers = [];
-                                return origSetCfg.call(this, sc);
+                        def(w.navigator, 'userAgent', () => "$safeUa");
+                        def(w.navigator, 'appVersion', () => "${safeUa.removePrefix("Mozilla/")}");
+                        def(w.navigator, 'platform', () => "${if (desktopMode) "Linux x86_64" else "Linux armv8l"}");
+                        def(w.navigator, 'hardwareConcurrency', () => ${vm.cpuCores});
+                        def(w.navigator, 'deviceMemory', () => $deviceMem);
+                        def(w.navigator, 'maxTouchPoints', () => ${if (desktopMode) 0 else 5});
+                        def(w.navigator, 'vendor', () => "${if (isFirefox) "" else "Google Inc."}");
+                        def(w.navigator, 'language', () => sharedGeo.locale);
+                        def(w.navigator, 'languages', () => sharedGeo.languages.slice());
+                        def(w.navigator, 'webdriver', () => false);
+                        def(w.navigator, 'doNotTrack', () => null);
+                        $uaDataShim
+                        def(w.navigator, 'connection', () => ({
+                            effectiveType: '4g',
+                            type: 'wifi',
+                            downlink: $downlinkMbps,
+                            rtt: $rttMs,
+                            saveData: false
+                        }));
+                        if (typeof w.navigator.getBattery === 'function' || !('getBattery' in w.navigator)) {
+                            w.navigator.getBattery = function() {
+                                const b = w.__dsBatteryConfig || sharedBattery;
+                                return Promise.resolve({
+                                    charging: b.charging,
+                                    chargingTime: b.chargingTime,
+                                    dischargingTime: b.dischargingTime,
+                                    level: b.level,
+                                    onchargingchange: null,
+                                    onlevelchange: null,
+                                    addEventListener: function() {},
+                                    removeEventListener: function() {}
+                                });
                             };
-                            safeSetCfg.__dsWrapped = true;
-                            origRTC.prototype.setConfiguration = safeSetCfg;
                         }
-                        const WrappedRTC = function(config, constraints) {
-                            const safeCfg = Object.assign({}, config || {});
-                            safeCfg.iceTransportPolicy = 'relay';
-                            safeCfg.iceServers = [];
-                            const pc = new origRTC(safeCfg, constraints);
-                            try {
-                                const origAdd = pc.addEventListener.bind(pc);
-                                pc.addEventListener = function(t, fn, opts) {
-                                    if (t === 'icecandidate' && typeof fn === 'function') {
-                                        return origAdd(t, function(ev) {
-                                            if (ev && ev.candidate) return;
-                                            return fn.call(this, ev);
-                                        }, opts);
+                        def(w, 'devicePixelRatio', () => $dpr);
+                        if (w.screen) {
+                            def(w.screen, 'width', () => $cssWidth);
+                            def(w.screen, 'height', () => $cssHeight);
+                            def(w.screen, 'availWidth', () => $cssWidth);
+                            def(w.screen, 'availHeight', () => $cssHeight);
+                            def(w.screen, 'colorDepth', () => 24);
+                            def(w.screen, 'pixelDepth', () => 24);
+                        }
+
+                        // Per-VM Partitioned localStorage / sessionStorage namespace
+                        if (!w.__dsStoragePatched && w.Storage && w.Storage.prototype) {
+                            w.__dsStoragePatched = true;
+                            const SP = w.Storage.prototype;
+                            const origGet = SP.getItem;
+                            const origSet = SP.setItem;
+                            const origRemove = SP.removeItem;
+                            const origClear = SP.clear;
+                            const origKey = SP.key;
+
+                            const getPrefix = () => w.__dsVmStoragePrefix || "ds_vm_1::";
+                            const pKey = (k) => {
+                                const ks = String(k);
+                                const pref = getPrefix();
+                                return ks.startsWith(pref) ? ks : (pref + ks);
+                            };
+
+                            SP.getItem = function(k) {
+                                const raw = origGet.call(this, pKey(k));
+                                return raw !== null ? raw : origGet.call(this, k);
+                            };
+                            SP.setItem = function(k, v) {
+                                return origSet.call(this, pKey(k), String(v));
+                            };
+                            SP.removeItem = function(k) {
+                                origRemove.call(this, pKey(k));
+                                origRemove.call(this, k);
+                            };
+                            SP.clear = function() {
+                                try {
+                                    const pref = getPrefix();
+                                    const toDel = [];
+                                    for (let i = 0; i < this.length; i++) {
+                                        const name = origKey.call(this, i);
+                                        if (name && name.startsWith(pref)) toDel.push(name);
                                     }
-                                    return origAdd(t, fn, opts);
+                                    toDel.forEach((n) => origRemove.call(this, n));
+                                } catch(e) { origClear.call(this); }
+                            };
+                            w.__dsWipeVmStorage = () => {
+                                try { w.localStorage.clear(); } catch(e) {}
+                                try { w.sessionStorage.clear(); } catch(e) {}
+                            };
+                        }
+
+                        // Deterministic Canvas + AudioContext Micro-Noise & WebRTC Guard
+                        if (!w.__dsAntiDetectPatched) {
+                            w.__dsAntiDetectPatched = true;
+
+                            if (w.CanvasRenderingContext2D && w.CanvasRenderingContext2D.prototype.getImageData) {
+                                const origGetImage = w.CanvasRenderingContext2D.prototype.getImageData;
+                                w.CanvasRenderingContext2D.prototype.getImageData = function(sx, sy, sw, sh) {
+                                    const img = origGetImage.apply(this, arguments);
+                                    try {
+                                        if (img && img.data && img.data.length >= 4) {
+                                            const s = (w.__dsNoiseSeed || 7) % 3;
+                                            img.data[0] = (img.data[0] ^ s) & 0xFF;
+                                        }
+                                    } catch(e) {}
+                                    return img;
                                 };
-                                Object.defineProperty(pc, 'onicecandidate', {
-                                    set: function(fn) {
-                                        origAdd('icecandidate', function(ev) {
-                                            if (ev && ev.candidate) return;
-                                            if (typeof fn === 'function') fn.call(pc, ev);
+                            }
+                            if (w.HTMLCanvasElement && w.HTMLCanvasElement.prototype.toDataURL) {
+                                const origToDataUrl = w.HTMLCanvasElement.prototype.toDataURL;
+                                w.HTMLCanvasElement.prototype.toDataURL = function() {
+                                    try {
+                                        const ctx = this.getContext && this.getContext('2d');
+                                        if (ctx && this.width > 0 && this.width <= 512 && this.height > 0 && this.height <= 512) {
+                                            const px = ctx.getImageData(0, 0, 1, 1);
+                                            const shift = ((w.__dsNoiseSeed || 5) % 2) === 0 ? 1 : -1;
+                                            px.data[3] = Math.max(0, Math.min(255, px.data[3] + shift));
+                                            ctx.putImageData(px, 0, 0);
+                                        }
+                                    } catch(e) {}
+                                    return origToDataUrl.apply(this, arguments);
+                                };
+                            }
+
+                            if (w.AudioBuffer && w.AudioBuffer.prototype.getChannelData) {
+                                const origChan = w.AudioBuffer.prototype.getChannelData;
+                                w.AudioBuffer.prototype.getChannelData = function(channel) {
+                                    const arr = origChan.apply(this, arguments);
+                                    try {
+                                        if (arr && arr.length > 0 && !arr.__dsJit) {
+                                            arr[0] = arr[0] + (((w.__dsNoiseSeed || 5) % 10) * 1e-7);
+                                            arr.__dsJit = true;
+                                        }
+                                    } catch(e) {}
+                                    return arr;
+                                };
+                            }
+
+                            const scrubSdp = (sdp) => {
+                                if (!sdp) return sdp;
+                                return String(sdp)
+                                    .replace(/^a=candidate:.*(?:\r?\n|$)/gm, '')
+                                    .replace(/^c=IN IP[46] .+$/gm, 'c=IN IP4 0.0.0.0');
+                            };
+                            const wrapDesc = (d) => {
+                                if (!d || !d.sdp) return d;
+                                const cleaned = scrubSdp(d.sdp);
+                                try {
+                                    if (typeof w.RTCSessionDescription === 'function') {
+                                        return new w.RTCSessionDescription({ type: d.type, sdp: cleaned });
+                                    }
+                                } catch(e) {}
+                                return { type: d.type, sdp: cleaned };
+                            };
+                            const patchRtcCtor = (origRTC) => {
+                                if (!origRTC || origRTC.__dsWrapped) return origRTC;
+                                if (origRTC.prototype) {
+                                    if (origRTC.prototype.setConfiguration && !origRTC.prototype.setConfiguration.__dsWrapped) {
+                                        const origSetCfg = origRTC.prototype.setConfiguration;
+                                        const safeSetCfg = function(cfg) {
+                                            const sc = Object.assign({}, cfg || {});
+                                            sc.iceTransportPolicy = 'relay';
+                                            sc.iceServers = [];
+                                            return origSetCfg.call(this, sc);
+                                        };
+                                        safeSetCfg.__dsWrapped = true;
+                                        origRTC.prototype.setConfiguration = safeSetCfg;
+                                    }
+                                    if (origRTC.prototype.createOffer && !origRTC.prototype.createOffer.__dsWrapped) {
+                                        const origCo = origRTC.prototype.createOffer;
+                                        const wrappedCo = function(a, b) {
+                                            if (typeof a === 'function') {
+                                                return origCo.call(this, function(desc) {
+                                                    try { a(wrapDesc(desc)); } catch(e) { a(desc); }
+                                                }, b);
+                                            }
+                                            return Promise.resolve(origCo.apply(this, arguments)).then(wrapDesc);
+                                        };
+                                        wrappedCo.__dsWrapped = true;
+                                        origRTC.prototype.createOffer = wrappedCo;
+                                    }
+                                    if (origRTC.prototype.createAnswer && !origRTC.prototype.createAnswer.__dsWrapped) {
+                                        const origCa = origRTC.prototype.createAnswer;
+                                        const wrappedCa = function(a, b) {
+                                            if (typeof a === 'function') {
+                                                return origCa.call(this, function(desc) {
+                                                    try { a(wrapDesc(desc)); } catch(e) { a(desc); }
+                                                }, b);
+                                            }
+                                            return Promise.resolve(origCa.apply(this, arguments)).then(wrapDesc);
+                                        };
+                                        wrappedCa.__dsWrapped = true;
+                                        origRTC.prototype.createAnswer = wrappedCa;
+                                    }
+                                    ['localDescription', 'currentLocalDescription', 'pendingLocalDescription'].forEach((prop) => {
+                                        const pd = Object.getOwnPropertyDescriptor(origRTC.prototype, prop);
+                                        if (pd && pd.get && !pd.get.__dsWrapped) {
+                                            const wg = function() { return wrapDesc(pd.get.call(this)); };
+                                            wg.__dsWrapped = true;
+                                            try {
+                                                Object.defineProperty(origRTC.prototype, prop, { get: wg, configurable: true });
+                                            } catch(e) {}
+                                        }
+                                    });
+                                }
+                                const WrappedRTC = function(config, constraints) {
+                                    const safeCfg = Object.assign({}, config || {});
+                                    safeCfg.iceTransportPolicy = 'relay';
+                                    safeCfg.iceServers = [];
+                                    const pc = new origRTC(safeCfg, constraints);
+                                    try {
+                                        const origAdd = pc.addEventListener.bind(pc);
+                                        pc.addEventListener = function(t, fn, opts) {
+                                            if (t === 'icecandidate' && typeof fn === 'function') {
+                                                return origAdd(t, function(ev) {
+                                                    if (ev && ev.candidate) return;
+                                                    return fn.call(this, ev);
+                                                }, opts);
+                                            }
+                                            return origAdd(t, fn, opts);
+                                        };
+                                        Object.defineProperty(pc, 'onicecandidate', {
+                                            set: function(fn) {
+                                                origAdd('icecandidate', function(ev) {
+                                                    if (ev && ev.candidate) return;
+                                                    if (typeof fn === 'function') fn.call(pc, ev);
+                                                });
+                                            },
+                                            configurable: true
                                         });
+                                    } catch(e) {}
+                                    return pc;
+                                };
+                                WrappedRTC.prototype = origRTC.prototype;
+                                if (typeof origRTC.generateCertificate === 'function') {
+                                    WrappedRTC.generateCertificate = origRTC.generateCertificate.bind(origRTC);
+                                }
+                                WrappedRTC.__dsWrapped = true;
+                                return WrappedRTC;
+                            };
+                            if (w.RTCPeerConnection) w.RTCPeerConnection = patchRtcCtor(w.RTCPeerConnection);
+                            if (w.webkitRTCPeerConnection) w.webkitRTCPeerConnection = patchRtcCtor(w.webkitRTCPeerConnection);
+                            if (w.mozRTCPeerConnection) w.mozRTCPeerConnection = patchRtcCtor(w.mozRTCPeerConnection);
+                        }
+
+                        if (!w.__dsWorkerPatched && typeof w.Worker === 'function' && typeof w.Blob === 'function' && w.URL && typeof w.URL.createObjectURL === 'function') {
+                            w.__dsWorkerPatched = true;
+                            const OrigWorker = w.Worker;
+                            const OrigBlob = w.Blob;
+                            const origCreateObj = w.URL.createObjectURL.bind(w.URL);
+                            w.Worker = function(scriptUrl, opts) {
+                                try {
+                                    let abs = String(scriptUrl || '');
+                                    if (!abs.startsWith('blob:') && !abs.startsWith('data:')) {
+                                        abs = new URL(abs, w.location.href).href;
+                                    }
+                                    const isMod = opts && opts.type === 'module';
+                                    const code = $escapedWorkerPreamble + (isMod ? ('\nimport ' + JSON.stringify(abs) + ';') : ('\nimportScripts(' + JSON.stringify(abs) + ');'));
+                                    const b = new OrigBlob([code], { type: 'application/javascript' });
+                                    return new OrigWorker(origCreateObj(b), opts);
+                                } catch(e) {
+                                    return new OrigWorker(scriptUrl, opts);
+                                }
+                            };
+                            w.Worker.prototype = OrigWorker.prototype;
+                        }
+
+                        if (!w.__dsGeoTzPatched && w.Date && w.Intl && w.Intl.DateTimeFormat) {
+                            w.__dsGeoTzPatched = true;
+                            const OrigDTF = w.Intl.DateTimeFormat;
+                            const origToString = w.Date.prototype.toString;
+                            const origToDateString = w.Date.prototype.toDateString;
+                            const origToTimeString = w.Date.prototype.toTimeString;
+                            const origToLocaleString = w.Date.prototype.toLocaleString;
+                            const origToLocaleDateString = w.Date.prototype.toLocaleDateString;
+                            const origToLocaleTimeString = w.Date.prototype.toLocaleTimeString;
+
+                            const formatGmtTag = (offsetMin) => {
+                                const sign = offsetMin >= 0 ? '+' : '-';
+                                const abs = Math.abs(offsetMin);
+                                const hh = String(Math.floor(abs / 60)).padStart(2, '0');
+                                const mm = String(abs % 60).padStart(2, '0');
+                                return 'GMT' + sign + hh + mm;
+                            };
+
+                            const calcOffsetMin = (dateObj, tz) => {
+                                try {
+                                    const secMs = Math.floor(dateObj.getTime() / 1000) * 1000;
+                                    if (isNaN(secMs)) return sharedGeo.offsetMin;
+                                    const dtf = new OrigDTF('en-US', {
+                                        timeZone: tz,
+                                        year: 'numeric', month: '2-digit', day: '2-digit',
+                                        hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+                                    });
+                                    const out = {};
+                                    dtf.formatToParts(secMs).forEach(p => { out[p.type] = p.value; });
+                                    const hh = out.hour === '24' ? 0 : Number(out.hour);
+                                    const utcTs = w.Date.UTC(Number(out.year), Number(out.month) - 1, Number(out.day), hh, Number(out.minute), Number(out.second));
+                                    return Math.round((utcTs - secMs) / 60000);
+                                } catch(e) {
+                                    return sharedGeo.offsetMin;
+                                }
+                            };
+
+                            const tzLongName = (dateObj, tz) => {
+                                try {
+                                    const partsList = new OrigDTF('en-US', { timeZone: tz, timeZoneName: 'long' }).formatToParts(dateObj);
+                                    for (let i = 0; i < partsList.length; i++) {
+                                        if (partsList[i].type === 'timeZoneName' && partsList[i].value) {
+                                            return partsList[i].value;
+                                        }
+                                    }
+                                } catch(e) {}
+                                return tz;
+                            };
+
+                            const extractParts = (dateObj, tz) => {
+                                const dtf = new OrigDTF('en-US', {
+                                    timeZone: tz,
+                                    weekday: 'short', month: 'short', day: '2-digit', year: 'numeric',
+                                    hour: '2-digit', minute: '2-digit', second: '2-digit', hourCycle: 'h23'
+                                });
+                                const out = {};
+                                dtf.formatToParts(dateObj).forEach(p => { out[p.type] = p.value; });
+                                if (out.hour === '24') out.hour = '00';
+                                return out;
+                            };
+
+                            w.Date.prototype.getTimezoneOffset = function() {
+                                if (isNaN(this.getTime())) return NaN;
+                                return -calcOffsetMin(this, w.__dsGeoConfig.tz);
+                            };
+
+                            const PatchedDTF = function(locales, options) {
+                                const cfg = w.__dsGeoConfig || sharedGeo;
+                                const nextLoc = (locales !== undefined && locales !== null && locales !== '' && !(Array.isArray(locales) && locales.length === 0)) ? locales : cfg.locale;
+                                const nextOpts = Object.assign({}, options || {});
+                                if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                                try {
+                                    return new OrigDTF(nextLoc, nextOpts);
+                                } catch(e) {
+                                    return new OrigDTF('en-US', nextOpts);
+                                }
+                            };
+                            PatchedDTF.prototype = OrigDTF.prototype;
+                            if (OrigDTF.supportedLocalesOf) {
+                                PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
+                            }
+                            try {
+                                Object.defineProperty(w.Intl, 'DateTimeFormat', {
+                                    value: PatchedDTF, configurable: true, writable: true
+                                });
+                            } catch(e) {
+                                w.Intl.DateTimeFormat = PatchedDTF;
+                            }
+
+                            w.Date.prototype.toLocaleString = function(locales, options) {
+                                try {
+                                    const cfg = w.__dsGeoConfig || sharedGeo;
+                                    const nextOpts = Object.assign({}, options || {});
+                                    if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                                    return origToLocaleString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
+                                } catch(e) { return origToLocaleString.apply(this, arguments); }
+                            };
+                            w.Date.prototype.toLocaleDateString = function(locales, options) {
+                                try {
+                                    const cfg = w.__dsGeoConfig || sharedGeo;
+                                    const nextOpts = Object.assign({}, options || {});
+                                    if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                                    return origToLocaleDateString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
+                                } catch(e) { return origToLocaleDateString.apply(this, arguments); }
+                            };
+                            w.Date.prototype.toLocaleTimeString = function(locales, options) {
+                                try {
+                                    const cfg = w.__dsGeoConfig || sharedGeo;
+                                    const nextOpts = Object.assign({}, options || {});
+                                    if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
+                                    return origToLocaleTimeString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
+                                } catch(e) { return origToLocaleTimeString.apply(this, arguments); }
+                            };
+                            w.Date.prototype.toDateString = function() {
+                                try {
+                                    if (isNaN(this.getTime())) return origToDateString.call(this);
+                                    const p = extractParts(this, (w.__dsGeoConfig || sharedGeo).tz);
+                                    return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year;
+                                } catch(e) { return origToDateString.call(this); }
+                            };
+                            w.Date.prototype.toTimeString = function() {
+                                try {
+                                    if (isNaN(this.getTime())) return origToTimeString.call(this);
+                                    const cfg = w.__dsGeoConfig || sharedGeo;
+                                    const p = extractParts(this, cfg.tz);
+                                    const om = calcOffsetMin(this, cfg.tz);
+                                    return p.hour + ':' + p.minute + ':' + p.second + ' ' + formatGmtTag(om) + ' (' + tzLongName(this, cfg.tz) + ')';
+                                } catch(e) { return origToTimeString.call(this); }
+                            };
+                            w.Date.prototype.toString = function() {
+                                try {
+                                    if (isNaN(this.getTime())) return origToString.call(this);
+                                    const cfg = w.__dsGeoConfig || sharedGeo;
+                                    const p = extractParts(this, cfg.tz);
+                                    const om = calcOffsetMin(this, cfg.tz);
+                                    return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year + ' ' +
+                                        p.hour + ':' + p.minute + ':' + p.second + ' ' + formatGmtTag(om) + ' (' + tzLongName(this, cfg.tz) + ')';
+                                } catch(e) { return origToString.call(this); }
+                            };
+                        }
+
+                        if (!w.__dsGeoLocPatched) {
+                            w.__dsGeoLocPatched = true;
+                            const makePosition = () => {
+                                const c = w.__dsGeoConfig || sharedGeo;
+                                return {
+                                    coords: {
+                                        latitude: c.lat,
+                                        longitude: c.lng,
+                                        altitude: 28.0,
+                                        accuracy: c.accuracy || 16.0,
+                                        altitudeAccuracy: 8.0,
+                                        heading: null,
+                                        speed: null
                                     },
+                                    timestamp: Date.now()
+                                };
+                            };
+                            const geoProxy = {
+                                getCurrentPosition: function(success) {
+                                    if (typeof success === 'function') {
+                                        setTimeout(() => { try { success(makePosition()); } catch(e) {} }, 50);
+                                    }
+                                },
+                                watchPosition: function(success) {
+                                    const watchId = Math.floor(Math.random() * 90000) + 1000;
+                                    if (typeof success === 'function') {
+                                        setTimeout(() => { try { success(makePosition()); } catch(e) {} }, 60);
+                                    }
+                                    return watchId;
+                                },
+                                clearWatch: function() {}
+                            };
+                            try {
+                                Object.defineProperty(w.navigator, 'geolocation', {
+                                    get: () => geoProxy,
                                     configurable: true
                                 });
                             } catch(e) {}
-                            return pc;
-                        };
-                        WrappedRTC.prototype = origRTC.prototype;
-                        if (typeof origRTC.generateCertificate === 'function') {
-                            WrappedRTC.generateCertificate = origRTC.generateCertificate.bind(origRTC);
-                        }
-                        WrappedRTC.__dsWrapped = true;
-                        return WrappedRTC;
-                    };
-                    if (window.RTCPeerConnection) window.RTCPeerConnection = patchRtcCtor(window.RTCPeerConnection);
-                    if (window.webkitRTCPeerConnection) window.webkitRTCPeerConnection = patchRtcCtor(window.webkitRTCPeerConnection);
-                }
 
-                if (!window.__dsGeoTzPatched) {
-                    window.__dsGeoTzPatched = true;
-                    const OrigDTF = window.Intl && window.Intl.DateTimeFormat;
-                    const origToString = Date.prototype.toString;
-                    const origToDateString = Date.prototype.toDateString;
-                    const origToTimeString = Date.prototype.toTimeString;
-                    const origToLocaleString = Date.prototype.toLocaleString;
-                    const origToLocaleDateString = Date.prototype.toLocaleDateString;
-                    const origToLocaleTimeString = Date.prototype.toLocaleTimeString;
-
-                    const formatGmtTag = (offsetMin) => {
-                        const sign = offsetMin >= 0 ? '+' : '-';
-                        const abs = Math.abs(offsetMin);
-                        const hh = String(Math.floor(abs / 60)).padStart(2, '0');
-                        const mm = String(abs % 60).padStart(2, '0');
-                        return 'GMT' + sign + hh + mm;
-                    };
-
-                    const extractParts = (dateObj, tz) => {
-                        const dtf = new OrigDTF('en-US', {
-                            timeZone: tz,
-                            weekday: 'short', month: 'short', day: '2-digit', year: 'numeric',
-                            hour: '2-digit', minute: '2-digit', second: '2-digit', hour12: false
-                        });
-                        const out = {};
-                        dtf.formatToParts(dateObj).forEach(p => { out[p.type] = p.value; });
-                        if (out.hour === '24') out.hour = '00';
-                        return out;
-                    };
-
-                    Date.prototype.getTimezoneOffset = function() {
-                        return window.__dsGeoConfig.jsOffsetMin;
-                    };
-
-                    if (OrigDTF) {
-                        const PatchedDTF = function(locales, options) {
-                            const cfg = window.__dsGeoConfig;
-                            const nextLoc = (locales !== undefined && locales !== '') ? locales : cfg.locale;
-                            const nextOpts = Object.assign({}, options || {});
-                            if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
-                            try {
-                                return new OrigDTF(nextLoc, nextOpts);
-                            } catch(e) {
-                                return new OrigDTF('en-US', nextOpts);
+                            if (w.navigator.permissions && w.navigator.permissions.query) {
+                                const origQuery = w.navigator.permissions.query.bind(w.navigator.permissions);
+                                w.navigator.permissions.query = function(desc) {
+                                    if (desc && desc.name === 'geolocation') {
+                                        return Promise.resolve({ state: 'granted', onchange: null });
+                                    }
+                                    return origQuery(desc);
+                                };
                             }
-                        };
-                        PatchedDTF.prototype = OrigDTF.prototype;
-                        if (OrigDTF.supportedLocalesOf) {
-                            PatchedDTF.supportedLocalesOf = OrigDTF.supportedLocalesOf.bind(OrigDTF);
-                        }
-                        try {
-                            Object.defineProperty(window.Intl, 'DateTimeFormat', {
-                                value: PatchedDTF, configurable: true, writable: true
-                            });
-                        } catch(e) {
-                            window.Intl.DateTimeFormat = PatchedDTF;
                         }
 
-                        Date.prototype.toLocaleString = function(locales, options) {
-                            try {
-                                const cfg = window.__dsGeoConfig;
-                                const nextOpts = Object.assign({}, options || {});
-                                if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
-                                return origToLocaleString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
-                            } catch(e) { return origToLocaleString.apply(this, arguments); }
-                        };
-                        Date.prototype.toLocaleDateString = function(locales, options) {
-                            try {
-                                const cfg = window.__dsGeoConfig;
-                                const nextOpts = Object.assign({}, options || {});
-                                if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
-                                return origToLocaleDateString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
-                            } catch(e) { return origToLocaleDateString.apply(this, arguments); }
-                        };
-                        Date.prototype.toLocaleTimeString = function(locales, options) {
-                            try {
-                                const cfg = window.__dsGeoConfig;
-                                const nextOpts = Object.assign({}, options || {});
-                                if (!nextOpts.timeZone) nextOpts.timeZone = cfg.tz;
-                                return origToLocaleTimeString.call(this, locales !== undefined ? locales : cfg.locale, nextOpts);
-                            } catch(e) { return origToLocaleTimeString.apply(this, arguments); }
-                        };
-                        Date.prototype.toDateString = function() {
-                            try {
-                                if (isNaN(this.getTime())) return origToDateString.call(this);
-                                const p = extractParts(this, window.__dsGeoConfig.tz);
-                                return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year;
-                            } catch(e) { return origToDateString.call(this); }
-                        };
-                        Date.prototype.toTimeString = function() {
-                            try {
-                                if (isNaN(this.getTime())) return origToTimeString.call(this);
-                                const cfg = window.__dsGeoConfig;
-                                const p = extractParts(this, cfg.tz);
-                                return p.hour + ':' + p.minute + ':' + p.second + ' ' + formatGmtTag(cfg.offsetMin) + ' (' + cfg.tz + ')';
-                            } catch(e) { return origToTimeString.call(this); }
-                        };
-                        Date.prototype.toString = function() {
-                            try {
-                                if (isNaN(this.getTime())) return origToString.call(this);
-                                const cfg = window.__dsGeoConfig;
-                                const p = extractParts(this, cfg.tz);
-                                return p.weekday + ' ' + p.month + ' ' + p.day + ' ' + p.year + ' ' +
-                                    p.hour + ':' + p.minute + ':' + p.second + ' ' + formatGmtTag(cfg.offsetMin) + ' (' + cfg.tz + ')';
-                            } catch(e) { return origToString.call(this); }
-                        };
-                    }
-                }
-
-                if (!window.__dsGeoLocPatched) {
-                    window.__dsGeoLocPatched = true;
-                    const makePosition = () => {
-                        const c = window.__dsGeoConfig;
-                        return {
-                            coords: {
-                                latitude: c.lat,
-                                longitude: c.lng,
-                                altitude: 28.0,
-                                accuracy: c.accuracy || 16.0,
-                                altitudeAccuracy: 8.0,
-                                heading: null,
-                                speed: null
-                            },
-                            timestamp: Date.now()
-                        };
-                    };
-                    const geoProxy = {
-                        getCurrentPosition: function(success) {
-                            if (typeof success === 'function') {
-                                setTimeout(() => { try { success(makePosition()); } catch(e) {} }, 50);
+                        const patchWebGl = (proto) => {
+                            if (!proto) return;
+                            if (!proto.__dsOrigGetParameter) {
+                                proto.__dsOrigGetParameter = proto.getParameter;
+                                proto.getParameter = function(p) {
+                                    if (p === 37445) return w.__dsGpuVendor || "$safeGpuVendor";
+                                    if (p === 37446) return w.__dsGpuRenderer || "$safeGpuRenderer";
+                                    return proto.__dsOrigGetParameter.apply(this, arguments);
+                                };
                             }
-                        },
-                        watchPosition: function(success) {
-                            const watchId = Math.floor(Math.random() * 90000) + 1000;
-                            if (typeof success === 'function') {
-                                setTimeout(() => { try { success(makePosition()); } catch(e) {} }, 60);
-                            }
-                            return watchId;
-                        },
-                        clearWatch: function() {}
-                    };
-                    try {
-                        Object.defineProperty(navigator, 'geolocation', {
-                            get: () => geoProxy,
-                            configurable: true
-                        });
-                    } catch(e) {}
-
-                    if (navigator.permissions && navigator.permissions.query) {
-                        const origQuery = navigator.permissions.query.bind(navigator.permissions);
-                        navigator.permissions.query = function(desc) {
-                            if (desc && desc.name === 'geolocation') {
-                                return Promise.resolve({ state: 'granted', onchange: null });
-                            }
-                            return origQuery(desc);
-                        };
-                    }
-                }
-
-                const patchWebGl = (proto) => {
-                    if (!proto) return;
-                    if (!proto.__dsOrigGetParameter) {
-                        proto.__dsOrigGetParameter = proto.getParameter;
-                        proto.getParameter = function(p) {
-                            if (p === 37445) return window.__dsGpuVendor || "$safeGpuVendor";
-                            if (p === 37446) return window.__dsGpuRenderer || "$safeGpuRenderer";
-                            return proto.__dsOrigGetParameter.apply(this, arguments);
-                        };
-                    }
-                    const guardElementDraw = (fnName) => {
-                        const orig = proto[fnName];
-                        if (typeof orig === 'function' && !orig.__dsGlGuard) {
-                            const wrapped = function() {
-                                try {
-                                    if (typeof this.isContextLost === 'function' && this.isContextLost()) return;
-                                    const boundEbo = proto.__dsOrigGetParameter.call(this, 0x8895);
-                                    if (!boundEbo) return;
-                                } catch(e) {}
-                                return orig.apply(this, arguments);
+                            const guardElementDraw = (fnName) => {
+                                const orig = proto[fnName];
+                                if (typeof orig === 'function' && !orig.__dsGlGuard) {
+                                    const wrapped = function() {
+                                        try {
+                                            if (typeof this.isContextLost === 'function' && this.isContextLost()) return;
+                                            const boundEbo = proto.__dsOrigGetParameter.call(this, 0x8895);
+                                            if (!boundEbo) return;
+                                        } catch(e) {}
+                                        return orig.apply(this, arguments);
+                                    };
+                                    wrapped.__dsGlGuard = true;
+                                    proto[fnName] = wrapped;
+                                }
                             };
-                            wrapped.__dsGlGuard = true;
-                            proto[fnName] = wrapped;
+                            guardElementDraw('drawElements');
+                            guardElementDraw('drawElementsInstanced');
+                            guardElementDraw('drawRangeElements');
+                        };
+                        if (w.WebGLRenderingContext) patchWebGl(w.WebGLRenderingContext.prototype);
+                        if (w.WebGL2RenderingContext) patchWebGl(w.WebGL2RenderingContext.prototype);
+
+                        if (!w.__dsIframeHooked && w.HTMLIFrameElement && w.HTMLIFrameElement.prototype) {
+                            w.__dsIframeHooked = true;
+                            const descCW = Object.getOwnPropertyDescriptor(w.HTMLIFrameElement.prototype, 'contentWindow');
+                            if (descCW && descCW.get) {
+                                Object.defineProperty(w.HTMLIFrameElement.prototype, 'contentWindow', {
+                                    get: function() {
+                                        const cw = descCW.get.call(this);
+                                        try { if (cw) patchWindowRuntime(cw); } catch(e) {}
+                                        return cw;
+                                    },
+                                    configurable: true
+                                });
+                            }
+                            const descCD = Object.getOwnPropertyDescriptor(w.HTMLIFrameElement.prototype, 'contentDocument');
+                            if (descCD && descCD.get) {
+                                Object.defineProperty(w.HTMLIFrameElement.prototype, 'contentDocument', {
+                                    get: function() {
+                                        const cd = descCD.get.call(this);
+                                        try { if (cd && cd.defaultView) patchWindowRuntime(cd.defaultView); } catch(e) {}
+                                        return cd;
+                                    },
+                                    configurable: true
+                                });
+                            }
+                            if (w.Node && w.Node.prototype) {
+                                const origAppend = w.Node.prototype.appendChild;
+                                w.Node.prototype.appendChild = function() {
+                                    const r = origAppend.apply(this, arguments);
+                                    try { if (r && r.tagName === 'IFRAME' && r.contentWindow) patchWindowRuntime(r.contentWindow); } catch(e) {}
+                                    return r;
+                                };
+                                const origInsert = w.Node.prototype.insertBefore;
+                                w.Node.prototype.insertBefore = function() {
+                                    const r = origInsert.apply(this, arguments);
+                                    try { if (r && r.tagName === 'IFRAME' && r.contentWindow) patchWindowRuntime(r.contentWindow); } catch(e) {}
+                                    return r;
+                                };
+                            }
                         }
-                    };
-                    guardElementDraw('drawElements');
-                    guardElementDraw('drawElementsInstanced');
-                    guardElementDraw('drawRangeElements');
-                    window.__dsGpuVendor = "$safeGpuVendor";
-                    window.__dsGpuRenderer = "$safeGpuRenderer";
+                    } catch(e) {}
                 };
-                if (window.WebGLRenderingContext) patchWebGl(WebGLRenderingContext.prototype);
-                if (window.WebGL2RenderingContext) patchWebGl(WebGL2RenderingContext.prototype);
+
+                patchWindowRuntime(window);
             } catch(e) {}
         })();
         ${buildVpnNetworkBridgeJs(vm.hasActiveVpnRoute)}

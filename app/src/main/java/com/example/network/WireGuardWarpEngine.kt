@@ -777,7 +777,7 @@ class WireGuardTunnelSession(
                         sock.receive(rx)
                         val raw = udpBuf.copyOf(rx.length)
                         val plainIp = WireGuardCrypto.unwrapDataPacket(activeKeys, raw)
-                        if (plainIp != null && plainIp.isNotEmpty()) {
+                        if (plainIp != null && plainIp.size >= 20 && ((plainIp[0].toInt() ushr 4) and 0xF) == 4) {
                             tunOut.write(plainIp)
                         }
                     } catch (_: java.net.SocketTimeoutException) {

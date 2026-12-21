@@ -117,6 +117,9 @@ data class LiveExitProbeResult(
     val countryCode: String = "",
     val countryName: String = "",
     val city: String = "",
+    val timeZoneId: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
     val warpActive: Boolean = false,
     val error: String = ""
 )
@@ -440,15 +443,30 @@ object OpenSourceVpnProviders {
         return out
     }
 
+    internal fun vpnGateQualityScore(server: VpnGateServer): Double {
+        val speedPart = minOf(server.speedMbps.coerceAtLeast(0), 200) * 0.65
+        val pingPart = when {
+            server.pingMs <= 0 -> 15.0
+            server.pingMs <= 40 -> 50.0
+            server.pingMs <= 90 -> 40.0
+            server.pingMs <= 160 -> 28.0
+            server.pingMs <= 260 -> 16.0
+            else -> 4.0
+        }
+        val reliabilityPart = if (server.score > 0L) {
+            minOf(kotlin.math.log10(server.score.toDouble().coerceAtLeast(10.0)) * 12.0, 75.0)
+        } else 0.0
+        return speedPart + pingPart + reliabilityPart
+    }
+
     fun rankVpnGateServers(servers: List<VpnGateServer>, preferredCountryIso: String?): List<VpnGateServer> {
         val pref = VmProxyHealthService.normalizeCountryIso(preferredCountryIso).takeIf { it.length == 2 }
         return servers.sortedWith(
             compareBy<VpnGateServer>(
                 { s -> if (pref != null && s.countryShort.equals(pref, ignoreCase = true)) 0 else 1 },
                 { s -> if (s.parsedConfig?.useTcp == true) 0 else 1 },
-                { s -> s.pingMs.coerceIn(1, 5000) },
-                { s -> -s.speedMbps },
-                { s -> -s.score }
+                { s -> -vpnGateQualityScore(s) },
+                { s -> s.pingMs.coerceIn(1, 5000) }
             )
         )
     }
@@ -1025,14 +1043,17 @@ object OpenSourceVpnProviders {
         var cc = geo?.optString("country_code").orEmpty().ifBlank { traceLoc }
         var cname = geo?.optString("country").orEmpty()
         var city = geo?.optString("city").orEmpty()
+        var tzId = geo?.optJSONObject("timezone")?.optString("id")?.trim().orEmpty()
+        var lat: Double? = geo?.takeIf { it.has("latitude") && !it.isNull("latitude") }?.optDouble("latitude")?.takeIf { !it.isNaN() }
+        var lon: Double? = geo?.takeIf { it.has("longitude") && !it.isNull("longitude") }?.optDouble("longitude")?.takeIf { !it.isNaN() }
 
-        // Secondary free Geo-IP check if ipwho.is rate-limits or leaves country empty
-        if (cc.isBlank() || finalIp.isBlank()) {
+        // Secondary free Geo-IP check if ipwho.is rate-limits or leaves country/timezone empty
+        if (cc.isBlank() || finalIp.isBlank() || tzId.isBlank()) {
             runCatching {
                 val url = if (finalIp.isNotBlank()) {
-                    "http://ip-api.com/json/$finalIp?fields=status,countryCode,country,city,query"
+                    "http://ip-api.com/json/$finalIp?fields=status,countryCode,country,city,timezone,lat,lon,query"
                 } else {
-                    "http://ip-api.com/json/?fields=status,countryCode,country,city,query"
+                    "http://ip-api.com/json/?fields=status,countryCode,country,city,timezone,lat,lon,query"
                 }
                 val req = Request.Builder().url(url).get().build()
                 directoryClient.newCall(req).execute().use { resp ->
@@ -1044,6 +1065,41 @@ object OpenSourceVpnProviders {
                             if (cc.isBlank()) cc = j.optString("countryCode").trim()
                             if (cname.isBlank()) cname = j.optString("country").trim()
                             if (city.isBlank()) city = j.optString("city").trim()
+                            if (tzId.isBlank()) tzId = j.optString("timezone").trim()
+                            if (lat == null && j.has("lat") && !j.isNull("lat")) {
+                                lat = j.optDouble("lat").takeIf { !it.isNaN() }
+                            }
+                            if (lon == null && j.has("lon") && !j.isNull("lon")) {
+                                lon = j.optDouble("lon").takeIf { !it.isNaN() }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        if (cc.isBlank() || finalIp.isBlank() || tzId.isBlank()) {
+            runCatching {
+                val url = if (finalIp.isNotBlank()) {
+                    "https://freeipapi.com/api/json/$finalIp"
+                } else {
+                    "https://freeipapi.com/api/json"
+                }
+                val req = Request.Builder().url(url).get().build()
+                directoryClient.newCall(req).execute().use { resp ->
+                    val body = resp.body?.string().orEmpty()
+                    if (resp.isSuccessful && body.startsWith("{")) {
+                        val j = JSONObject(body)
+                        if (finalIp.isBlank()) finalIp = j.optString("ipAddress").trim()
+                        if (cc.isBlank()) cc = j.optString("countryCode").trim()
+                        if (cname.isBlank()) cname = j.optString("countryName").trim()
+                        if (city.isBlank()) city = j.optString("cityName").trim()
+                        if (tzId.isBlank()) tzId = j.optJSONArray("timeZones")?.optString(0)?.trim().orEmpty()
+                        if (lat == null && j.has("latitude") && !j.isNull("latitude")) {
+                            lat = j.optDouble("latitude").takeIf { !it.isNaN() }
+                        }
+                        if (lon == null && j.has("longitude") && !j.isNull("longitude")) {
+                            lon = j.optDouble("longitude").takeIf { !it.isNaN() }
                         }
                     }
                 }
@@ -1057,6 +1113,9 @@ object OpenSourceVpnProviders {
                 countryCode = VmProxyHealthService.normalizeCountryIso(cc),
                 countryName = cname,
                 city = city,
+                timeZoneId = tzId,
+                latitude = lat,
+                longitude = lon,
                 warpActive = warpOn
             )
         }

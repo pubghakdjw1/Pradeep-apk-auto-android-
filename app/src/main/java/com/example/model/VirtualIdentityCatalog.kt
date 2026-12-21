@@ -1,6 +1,8 @@
 package com.example.model
 
 import com.example.data.db.VirtualDeviceEntity
+import com.example.network.LiveExitGeoRegistry
+import com.example.network.SystemVpnStateHolder
 import kotlin.random.Random
 
 enum class SyncInputMode(val label: String) {
@@ -63,18 +65,19 @@ enum class IdentityCountry(
         get() = if (code.equals("UK", ignoreCase = true)) "GB" else code
 
     companion object {
-        fun fromNameOrCode(raw: String?): IdentityCountry {
+        fun findExactOrNull(raw: String?): IdentityCountry? {
             val q = raw?.trim().orEmpty()
-            if (q.isEmpty()) return INDIA
+            if (q.isEmpty()) return null
             return entries.find {
                 it.displayName.equals(q, ignoreCase = true) ||
                     it.code.equals(q, ignoreCase = true) ||
                     it.isoAlpha2.equals(q, ignoreCase = true) ||
                     it.name.equals(q, ignoreCase = true)
             } ?: when {
+                q.contains("india", ignoreCase = true) -> INDIA
                 q.contains("pak", ignoreCase = true) -> PAKISTAN
-                q.contains("usa", ignoreCase = true) || q.contains("america", ignoreCase = true) -> UNITED_STATES
-                q.contains("britain", ignoreCase = true) || q.contains("england", ignoreCase = true) -> UNITED_KINGDOM
+                q.contains("usa", ignoreCase = true) || q.contains("united states", ignoreCase = true) || q.contains("america", ignoreCase = true) -> UNITED_STATES
+                q.contains("united kingdom", ignoreCase = true) || q.contains("britain", ignoreCase = true) || q.contains("england", ignoreCase = true) -> UNITED_KINGDOM
                 q.contains("emirates", ignoreCase = true) || q.contains("dubai", ignoreCase = true) -> UAE
                 q.contains("bangla", ignoreCase = true) -> BANGLADESH
                 q.contains("indo", ignoreCase = true) -> INDONESIA
@@ -85,9 +88,11 @@ enum class IdentityCountry(
                 q.contains("franc", ignoreCase = true) -> FRANCE
                 q.contains("korea", ignoreCase = true) -> SOUTH_KOREA
                 q.contains("nether", ignoreCase = true) || q.contains("holland", ignoreCase = true) -> NETHERLANDS
-                else -> INDIA
+                else -> null
             }
         }
+
+        fun fromNameOrCode(raw: String?): IdentityCountry = findExactOrNull(raw) ?: INDIA
     }
 }
 
@@ -100,7 +105,10 @@ data class VirtualGeoTimezoneProfile(
     val jsLocaleTag: String,
     val acceptLanguageHeader: String,
     val latitude: Double,
-    val longitude: Double
+    val longitude: Double,
+    val countryDisplayCode: String = country.code,
+    val countryCodeIso: String = country.isoAlpha2,
+    val countryDisplayName: String = country.displayName
 ) {
     val gmtLabel: String
         get() {
@@ -847,33 +855,186 @@ object VirtualIdentityCatalog {
         fallbackClipboard: String
     ): String = targetVmClipboard.ifBlank { fallbackClipboard }
 
+    private fun isValidIanaTimeZone(rawTz: String?): Boolean {
+        val candidate = rawTz?.trim().orEmpty()
+        if (candidate.isEmpty()) return false
+        if (candidate.equals("UTC", ignoreCase = true) || candidate.startsWith("GMT", ignoreCase = true)) return true
+        return java.util.TimeZone.getTimeZone(candidate).id == candidate
+    }
+
+    private data class ExtraCountryGeoSeed(
+        val isoCode: String,
+        val displayName: String,
+        val city: String,
+        val state: String,
+        val timeZoneId: String,
+        val jsLocaleTag: String,
+        val acceptLanguageHeader: String,
+        val lat: Double,
+        val lng: Double
+    )
+
+    private val extraCountryGeoSeeds: Map<String, ExtraCountryGeoSeed> = listOf(
+        ExtraCountryGeoSeed("AU", "Australia", "Sydney", "New South Wales", "Australia/Sydney", "en-AU", "en-AU,en-US;q=0.9,en;q=0.8", -33.8688, 151.2093),
+        ExtraCountryGeoSeed("NZ", "New Zealand", "Auckland", "Auckland", "Pacific/Auckland", "en-NZ", "en-NZ,en-US;q=0.9,en;q=0.8", -36.8485, 174.7633),
+        ExtraCountryGeoSeed("IE", "Ireland", "Dublin", "Leinster", "Europe/Dublin", "en-IE", "en-IE,en-GB;q=0.9,en;q=0.8", 53.3498, -6.2603),
+        ExtraCountryGeoSeed("PL", "Poland", "Warsaw", "Masovian", "Europe/Warsaw", "pl-PL", "pl-PL,pl;q=0.9,en-US;q=0.8,en;q=0.7", 52.2297, 21.0122),
+        ExtraCountryGeoSeed("IT", "Italy", "Milan", "Lombardy", "Europe/Rome", "it-IT", "it-IT,it;q=0.9,en-US;q=0.8,en;q=0.7", 45.4642, 9.1900),
+        ExtraCountryGeoSeed("ES", "Spain", "Madrid", "Madrid", "Europe/Madrid", "es-ES", "es-ES,es;q=0.9,en-US;q=0.8,en;q=0.7", 40.4168, -3.7038),
+        ExtraCountryGeoSeed("PT", "Portugal", "Lisbon", "Lisbon", "Europe/Lisbon", "pt-PT", "pt-PT,pt;q=0.9,en-US;q=0.8,en;q=0.7", 38.7223, -9.1393),
+        ExtraCountryGeoSeed("CH", "Switzerland", "Zurich", "Zurich", "Europe/Zurich", "de-CH", "de-CH,de;q=0.9,en-US;q=0.8,en;q=0.7", 47.3769, 8.5417),
+        ExtraCountryGeoSeed("AT", "Austria", "Vienna", "Vienna", "Europe/Vienna", "de-AT", "de-AT,de;q=0.9,en-US;q=0.8,en;q=0.7", 48.2082, 16.3738),
+        ExtraCountryGeoSeed("BE", "Belgium", "Brussels", "Brussels", "Europe/Brussels", "fr-BE", "fr-BE,nl-BE;q=0.9,en-US;q=0.8,en;q=0.7", 50.8503, 4.3517),
+        ExtraCountryGeoSeed("SE", "Sweden", "Stockholm", "Stockholm", "Europe/Stockholm", "sv-SE", "sv-SE,sv;q=0.9,en-US;q=0.8,en;q=0.7", 59.3293, 18.0686),
+        ExtraCountryGeoSeed("NO", "Norway", "Oslo", "Oslo", "Europe/Oslo", "nb-NO", "nb-NO,nb;q=0.9,en-US;q=0.8,en;q=0.7", 59.9139, 10.7522),
+        ExtraCountryGeoSeed("DK", "Denmark", "Copenhagen", "Capital Region", "Europe/Copenhagen", "da-DK", "da-DK,da;q=0.9,en-US;q=0.8,en;q=0.7", 55.6761, 12.5683),
+        ExtraCountryGeoSeed("FI", "Finland", "Helsinki", "Uusimaa", "Europe/Helsinki", "fi-FI", "fi-FI,fi;q=0.9,en-US;q=0.8,en;q=0.7", 60.1699, 24.9384),
+        ExtraCountryGeoSeed("CZ", "Czechia", "Prague", "Prague", "Europe/Prague", "cs-CZ", "cs-CZ,cs;q=0.9,en-US;q=0.8,en;q=0.7", 50.0755, 14.4378),
+        ExtraCountryGeoSeed("RO", "Romania", "Bucharest", "Bucharest", "Europe/Bucharest", "ro-RO", "ro-RO,ro;q=0.9,en-US;q=0.8,en;q=0.7", 44.4268, 26.1025),
+        ExtraCountryGeoSeed("HU", "Hungary", "Budapest", "Budapest", "Europe/Budapest", "hu-HU", "hu-HU,hu;q=0.9,en-US;q=0.8,en;q=0.7", 47.4979, 19.0402),
+        ExtraCountryGeoSeed("GR", "Greece", "Athens", "Attica", "Europe/Athens", "el-GR", "el-GR,el;q=0.9,en-US;q=0.8,en;q=0.7", 37.9838, 23.7275),
+        ExtraCountryGeoSeed("BG", "Bulgaria", "Sofia", "Sofia", "Europe/Sofia", "bg-BG", "bg-BG,bg;q=0.9,en-US;q=0.8,en;q=0.7", 42.6977, 23.3219),
+        ExtraCountryGeoSeed("SK", "Slovakia", "Bratislava", "Bratislava", "Europe/Bratislava", "sk-SK", "sk-SK,sk;q=0.9,en-US;q=0.8,en;q=0.7", 48.1486, 17.1077),
+        ExtraCountryGeoSeed("HR", "Croatia", "Zagreb", "Zagreb", "Europe/Zagreb", "hr-HR", "hr-HR,hr;q=0.9,en-US;q=0.8,en;q=0.7", 45.8150, 15.9819),
+        ExtraCountryGeoSeed("LT", "Lithuania", "Vilnius", "Vilnius", "Europe/Vilnius", "lt-LT", "lt-LT,lt;q=0.9,en-US;q=0.8,en;q=0.7", 54.6872, 25.2797),
+        ExtraCountryGeoSeed("LV", "Latvia", "Riga", "Riga", "Europe/Riga", "lv-LV", "lv-LV,lv;q=0.9,en-US;q=0.8,en;q=0.7", 56.9496, 24.1052),
+        ExtraCountryGeoSeed("EE", "Estonia", "Tallinn", "Harju", "Europe/Tallinn", "et-EE", "et-EE,et;q=0.9,en-US;q=0.8,en;q=0.7", 59.4370, 24.7536),
+        ExtraCountryGeoSeed("UA", "Ukraine", "Kyiv", "Kyiv", "Europe/Kyiv", "uk-UA", "uk-UA,uk;q=0.9,en-US;q=0.8,en;q=0.7", 50.4501, 30.5234),
+        ExtraCountryGeoSeed("RU", "Russia", "Moscow", "Moscow", "Europe/Moscow", "ru-RU", "ru-RU,ru;q=0.9,en-US;q=0.8,en;q=0.7", 55.7558, 37.6173),
+        ExtraCountryGeoSeed("TR", "Turkey", "Istanbul", "Istanbul", "Europe/Istanbul", "tr-TR", "tr-TR,tr;q=0.9,en-US;q=0.8,en;q=0.7", 41.0082, 28.9784),
+        ExtraCountryGeoSeed("IL", "Israel", "Tel Aviv", "Tel Aviv", "Asia/Jerusalem", "he-IL", "he-IL,en-US;q=0.9,en;q=0.8", 32.0853, 34.7818),
+        ExtraCountryGeoSeed("SA", "Saudi Arabia", "Riyadh", "Riyadh", "Asia/Riyadh", "ar-SA", "ar-SA,en-US;q=0.9,en;q=0.8", 24.7136, 46.6753),
+        ExtraCountryGeoSeed("QA", "Qatar", "Doha", "Doha", "Asia/Qatar", "ar-QA", "ar-QA,en-US;q=0.9,en;q=0.8", 25.2854, 51.5310),
+        ExtraCountryGeoSeed("KW", "Kuwait", "Kuwait City", "Al Asimah", "Asia/Kuwait", "ar-KW", "ar-KW,en-US;q=0.9,en;q=0.8", 29.3759, 47.9774),
+        ExtraCountryGeoSeed("OM", "Oman", "Muscat", "Muscat", "Asia/Muscat", "ar-OM", "ar-OM,en-US;q=0.9,en;q=0.8", 23.5880, 58.3829),
+        ExtraCountryGeoSeed("BH", "Bahrain", "Manama", "Capital", "Asia/Bahrain", "ar-BH", "ar-BH,en-US;q=0.9,en;q=0.8", 26.2285, 50.5860),
+        ExtraCountryGeoSeed("EG", "Egypt", "Cairo", "Cairo", "Africa/Cairo", "ar-EG", "ar-EG,en-US;q=0.9,en;q=0.8", 30.0444, 31.2357),
+        ExtraCountryGeoSeed("ZA", "South Africa", "Johannesburg", "Gauteng", "Africa/Johannesburg", "en-ZA", "en-ZA,en-US;q=0.9,en;q=0.8", -26.2041, 28.0473),
+        ExtraCountryGeoSeed("NG", "Nigeria", "Lagos", "Lagos", "Africa/Lagos", "en-NG", "en-NG,en-US;q=0.9,en;q=0.8", 6.5244, 3.3792),
+        ExtraCountryGeoSeed("KE", "Kenya", "Nairobi", "Nairobi", "Africa/Nairobi", "en-KE", "en-KE,en-US;q=0.9,en;q=0.8", -1.2921, 36.8219),
+        ExtraCountryGeoSeed("MA", "Morocco", "Casablanca", "Casablanca", "Africa/Casablanca", "fr-MA", "fr-MA,ar-MA;q=0.9,en-US;q=0.8,en;q=0.7", 33.5731, -7.5898),
+        ExtraCountryGeoSeed("BR", "Brazil", "Sao Paulo", "Sao Paulo", "America/Sao_Paulo", "pt-BR", "pt-BR,pt;q=0.9,en-US;q=0.8,en;q=0.7", -23.5505, -46.6333),
+        ExtraCountryGeoSeed("MX", "Mexico", "Mexico City", "CDMX", "America/Mexico_City", "es-MX", "es-MX,es;q=0.9,en-US;q=0.8,en;q=0.7", 19.4326, -99.1332),
+        ExtraCountryGeoSeed("AR", "Argentina", "Buenos Aires", "CABA", "America/Argentina/Buenos_Aires", "es-AR", "es-AR,es;q=0.9,en-US;q=0.8,en;q=0.7", -34.6037, -58.3816),
+        ExtraCountryGeoSeed("CL", "Chile", "Santiago", "Santiago", "America/Santiago", "es-CL", "es-CL,es;q=0.9,en-US;q=0.8,en;q=0.7", -33.4489, -70.6693),
+        ExtraCountryGeoSeed("CO", "Colombia", "Bogota", "Bogota", "America/Bogota", "es-CO", "es-CO,es;q=0.9,en-US;q=0.8,en;q=0.7", 4.7110, -74.0721),
+        ExtraCountryGeoSeed("PE", "Peru", "Lima", "Lima", "America/Lima", "es-PE", "es-PE,es;q=0.9,en-US;q=0.8,en;q=0.7", -12.0464, -77.0428),
+        ExtraCountryGeoSeed("HK", "Hong Kong", "Hong Kong", "Hong Kong", "Asia/Hong_Kong", "zh-HK", "zh-HK,zh;q=0.9,en-US;q=0.8,en;q=0.7", 22.3193, 114.1694),
+        ExtraCountryGeoSeed("TW", "Taiwan", "Taipei", "Taipei", "Asia/Taipei", "zh-TW", "zh-TW,zh;q=0.9,en-US;q=0.8,en;q=0.7", 25.0330, 121.5654),
+        ExtraCountryGeoSeed("TH", "Thailand", "Bangkok", "Bangkok", "Asia/Bangkok", "th-TH", "th-TH,th;q=0.9,en-US;q=0.8,en;q=0.7", 13.7563, 100.5018),
+        ExtraCountryGeoSeed("VN", "Vietnam", "Ho Chi Minh City", "Ho Chi Minh", "Asia/Ho_Chi_Minh", "vi-VN", "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7", 10.8231, 106.6297),
+        ExtraCountryGeoSeed("MY", "Malaysia", "Kuala Lumpur", "Kuala Lumpur", "Asia/Kuala_Lumpur", "ms-MY", "ms-MY,en-MY;q=0.9,en-US;q=0.8,en;q=0.7", 3.1390, 101.6869),
+        ExtraCountryGeoSeed("PH", "Philippines", "Manila", "Metro Manila", "Asia/Manila", "en-PH", "en-PH,en-US;q=0.9,en;q=0.8", 14.5995, 120.9842),
+        ExtraCountryGeoSeed("KZ", "Kazakhstan", "Almaty", "Almaty", "Asia/Almaty", "kk-KZ", "kk-KZ,ru-KZ;q=0.9,en-US;q=0.8,en;q=0.7", 43.2220, 76.8512),
+        ExtraCountryGeoSeed("LK", "Sri Lanka", "Colombo", "Western", "Asia/Colombo", "en-LK", "en-LK,si-LK;q=0.9,en;q=0.8", 6.9271, 79.8612),
+        ExtraCountryGeoSeed("NP", "Nepal", "Kathmandu", "Bagmati", "Asia/Kathmandu", "ne-NP", "ne-NP,en-US;q=0.9,en;q=0.8", 27.7172, 85.3240)
+    ).associateBy { it.isoCode }
+
     fun resolveGeoTimezone(
         vm: VirtualDeviceEntity,
         nowMs: Long = System.currentTimeMillis()
     ): VirtualGeoTimezoneProfile {
-        val country = IdentityCountry.fromNameOrCode(vm.personaCountry)
-        val countryData = localeByCountry[country] ?: indiaData
-        val citySeed = countryData.cities.find {
-            it.city.equals(vm.personaCity.trim(), ignoreCase = true)
-        } ?: countryData.cities.first()
-        val tzId = citySeed.timeZoneId.ifBlank { country.defaultTimeZoneId }
+        val liveVmGeo = if (vm.hasActiveVpnRoute) {
+            LiveExitGeoRegistry.getForVm(vm.id, vm.vpnExitIp)
+        } else {
+            null
+        }
+        val sysVpn = if (!vm.hasActiveVpnRoute) SystemVpnStateHolder.state.value else null
+        val activeSysVpn = sysVpn?.takeIf { it.isConnected && it.countryCode.isNotBlank() }
+
+        val effectiveCountryCodeOrName = when {
+            liveVmGeo != null && liveVmGeo.countryCode.isNotBlank() -> liveVmGeo.countryCode
+            vm.hasActiveVpnRoute && vm.vpnExitCountry.isNotBlank() -> vm.vpnExitCountry
+            activeSysVpn != null -> activeSysVpn.countryCode
+            else -> vm.personaCountry
+        }.trim()
+
+        val normIsoCandidate = when (val up = effectiveCountryCodeOrName.uppercase()) {
+            "UK" -> "GB"
+            else -> up
+        }.takeIf { it.length == 2 && it.all { ch -> ch in 'A'..'Z' } }
+
+        val presetCountry = IdentityCountry.findExactOrNull(effectiveCountryCodeOrName)
+        val extraSeed = if (presetCountry == null) {
+            (normIsoCandidate?.let { extraCountryGeoSeeds[it] }
+                ?: extraCountryGeoSeeds.values.find {
+                    it.displayName.equals(effectiveCountryCodeOrName, ignoreCase = true)
+                })
+        } else null
+
+        val liveTzCandidate = when {
+            liveVmGeo != null && isValidIanaTimeZone(liveVmGeo.timeZoneId) -> liveVmGeo.timeZoneId
+            activeSysVpn != null && isValidIanaTimeZone(activeSysVpn.timeZoneId) -> activeSysVpn.timeZoneId
+            else -> null
+        }
+
+        val resolvedIso = presetCountry?.isoAlpha2 ?: extraSeed?.isoCode ?: normIsoCandidate ?: IdentityCountry.INDIA.isoAlpha2
+        val country = presetCountry ?: if (extraSeed == null && normIsoCandidate == null) IdentityCountry.INDIA else IdentityCountry.UNITED_STATES
+        val countryData = localeByCountry[presetCountry]
+        val personaSameCountry = IdentityCountry.fromNameOrCode(vm.personaCountry).isoAlpha2.equals(resolvedIso, ignoreCase = true)
+
+        val preferredCityName = when {
+            liveVmGeo != null && liveVmGeo.city.isNotBlank() -> liveVmGeo.city
+            activeSysVpn != null && activeSysVpn.city.isNotBlank() -> activeSysVpn.city
+            personaSameCountry && vm.personaCity.isNotBlank() -> vm.personaCity
+            extraSeed != null -> extraSeed.city
+            countryData != null -> countryData.cities.first().city
+            else -> resolvedIso
+        }
+        val citySeed = countryData?.cities?.find {
+            it.city.equals(preferredCityName.trim(), ignoreCase = true)
+        } ?: countryData?.cities?.firstOrNull()
+
+        val tzId = liveTzCandidate
+            ?: extraSeed?.timeZoneId
+            ?: citySeed?.timeZoneId?.ifBlank { country.defaultTimeZoneId }
+            ?: "UTC"
         val offsetMins = java.util.TimeZone.getTimeZone(tzId).getOffset(nowMs) / 60000
+
+        val (jsLocaleTag, acceptLangHeader) = when {
+            presetCountry != null -> presetCountry.jsLocaleTag to presetCountry.acceptLanguageHeader
+            extraSeed != null -> extraSeed.jsLocaleTag to extraSeed.acceptLanguageHeader
+            normIsoCandidate != null -> {
+                val matchedLocale = java.util.Locale.getAvailableLocales().firstOrNull {
+                    it.country.equals(normIsoCandidate, ignoreCase = true) && it.language.isNotBlank()
+                }
+                val lang = matchedLocale?.language?.takeIf { it.isNotBlank() } ?: "en"
+                val tag = "$lang-$normIsoCandidate"
+                tag to "$tag,$lang;q=0.9,en-US;q=0.8,en;q=0.7"
+            }
+            else -> IdentityCountry.INDIA.jsLocaleTag to IdentityCountry.INDIA.acceptLanguageHeader
+        }
+
+        val baseLat = liveVmGeo?.latitude ?: activeSysVpn?.latitude ?: extraSeed?.lat ?: citySeed?.latitude ?: 0.0
+        val baseLng = liveVmGeo?.longitude ?: activeSysVpn?.longitude ?: extraSeed?.lng ?: citySeed?.longitude ?: 0.0
+
         // Deterministic per-VM micro-offset (~1.5km) so parallel devices don't share exact same GPS pin
         val seed = (vm.id.coerceAtLeast(1L) * 37L)
         val latJitter = (((seed % 29L) - 14L) * 0.0011)
         val lngJitter = ((((seed / 7L) % 29L) - 14L) * 0.0011)
-        val lat = ((citySeed.latitude + latJitter) * 10000.0).toLong() / 10000.0
-        val lng = ((citySeed.longitude + lngJitter) * 10000.0).toLong() / 10000.0
+        val lat = ((baseLat + latJitter) * 10000.0).toLong() / 10000.0
+        val lng = ((baseLng + lngJitter) * 10000.0).toLong() / 10000.0
+        val displayCode = presetCountry?.code ?: extraSeed?.isoCode ?: normIsoCandidate ?: country.code
+        val displayName = presetCountry?.displayName ?: extraSeed?.displayName ?: (liveVmGeo?.countryName?.ifBlank { resolvedIso } ?: resolvedIso)
+
         return VirtualGeoTimezoneProfile(
             country = country,
-            city = if (vm.personaCity.isNotBlank()) vm.personaCity else citySeed.city,
-            state = if (vm.personaState.isNotBlank()) vm.personaState else citySeed.state,
+            city = preferredCityName,
+            state = when {
+                personaSameCountry && vm.personaState.isNotBlank() -> vm.personaState
+                extraSeed != null -> extraSeed.state
+                citySeed != null -> citySeed.state
+                else -> displayName
+            },
             timeZoneId = tzId,
             utcOffsetMinutes = offsetMins,
-            jsLocaleTag = country.jsLocaleTag,
-            acceptLanguageHeader = country.acceptLanguageHeader,
+            jsLocaleTag = jsLocaleTag,
+            acceptLanguageHeader = acceptLangHeader,
             latitude = lat,
-            longitude = lng
+            longitude = lng,
+            countryDisplayCode = displayCode,
+            countryCodeIso = resolvedIso,
+            countryDisplayName = displayName
         )
     }
 

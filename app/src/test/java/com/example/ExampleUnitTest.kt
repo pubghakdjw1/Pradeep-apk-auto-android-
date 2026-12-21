@@ -19,16 +19,23 @@ import com.example.model.VirtualAppCatalog
 import com.example.model.VirtualAppId
 import com.example.model.VirtualBrowserEngine
 import com.example.model.VirtualIdentityCatalog
+import com.example.network.BackgroundPoolSnapshot
 import com.example.network.BackgroundProxyPingPool
+import com.example.network.LiveExitGeoRegistry
+import com.example.network.LiveVmProxyEndpointRegistry
 import com.example.network.OpenSourceVpnProvider
 import com.example.network.OpenSourceVpnProviders
 import com.example.network.OpenVpnProtocolUtils
+import com.example.network.ParsedOvpnConfig
 import com.example.network.ParsedProxyEndpoint
 import com.example.network.ProxyParser
+import com.example.network.SystemVpnPhase
+import com.example.network.SystemVpnStateHolder
 import com.example.network.VerifiedIpResult
 import com.example.network.VmProxyHealthService
 import com.example.network.VmProxyNetworkPool
 import com.example.network.VmVpnProtocol
+import com.example.network.VpnGateServer
 import com.example.network.WireGuardCrypto
 import com.example.ui.virtualapps.BrowserFormScripts
 import com.example.ui.virtualapps.buildAudioStreamGuardJs
@@ -36,6 +43,7 @@ import com.example.ui.virtualapps.buildBrowserClientHints
 import com.example.ui.virtualapps.buildFingerprintShimJs
 import com.example.ui.virtualapps.buildUserAgent
 import com.example.ui.virtualapps.extractPlayStoreAppDetails
+import com.example.ui.virtualapps.shouldHardReloadWebView
 import com.example.ui.virtualapps.vmFingerprintSignature
 import com.example.viewmodel.BrowserTabState
 import com.example.viewmodel.DroidSpaceViewModel
@@ -45,6 +53,7 @@ import com.example.viewmodel.WorkerStatus
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import java.net.Inet4Address
@@ -1211,5 +1220,445 @@ class ExampleUnitTest {
         assertTrue(cookieJs.contains("MutationObserver"))
         assertTrue(cookieJs.contains("sign in"))
         assertTrue(cookieJs.contains("reject|decline"))
+    }
+
+    @Test
+    fun `live exit geo registry aligns browser timezone locale and system vpn fallback`() {
+        LiveExitGeoRegistry.clearForTests()
+        SystemVpnStateHolder.update {
+            it.copy(
+                phase = SystemVpnPhase.DISCONNECTED,
+                countryCode = "",
+                city = "",
+                timeZoneId = "",
+                exitIp = ""
+            )
+        }
+
+        // VM persona is New York, but proxy exits in Los Angeles (America/Los_Angeles)
+        val usVm = VirtualDeviceEntity(
+            id = 41L,
+            name = "US VM",
+            personaCountry = "United States",
+            personaCity = "New York",
+            vpnEnabled = true,
+            vpnProtocol = "SOCKS5",
+            vpnHost = "45.10.20.30",
+            vpnPort = 1080,
+            vpnExitIp = "45.10.20.30",
+            vpnExitCountry = "US"
+        )
+        LiveExitGeoRegistry.recordVmGeo(
+            vmId = 41L,
+            exitIp = "45.10.20.30",
+            countryCode = "US",
+            countryName = "United States",
+            city = "Los Angeles",
+            timeZoneId = "America/Los_Angeles",
+            latitude = 34.0522,
+            longitude = -118.2437
+        )
+        val resolvedUs = VirtualIdentityCatalog.resolveGeoTimezone(usVm)
+        assertEquals("America/Los_Angeles", resolvedUs.timeZoneId)
+        assertEquals("Los Angeles", resolvedUs.city)
+        assertEquals("en-US", resolvedUs.jsLocaleTag)
+
+        // Switching VM to Direct while System VPN (WARP/OpenVPN) is connected in Germany locks to Berlin
+        LiveExitGeoRegistry.clearVm(41L)
+        SystemVpnStateHolder.update {
+            it.copy(
+                phase = SystemVpnPhase.CONNECTED,
+                countryCode = "DE",
+                countryName = "Germany",
+                city = "Frankfurt",
+                timeZoneId = "Europe/Berlin",
+                exitIp = "185.220.10.5"
+            )
+        }
+        val directWithSysVpn = usVm.copy(vpnEnabled = false, vpnExitIp = "", vpnExitCountry = "")
+        val resolvedDe = VirtualIdentityCatalog.resolveGeoTimezone(directWithSysVpn)
+        assertEquals(IdentityCountry.GERMANY, resolvedDe.country)
+        assertEquals("Europe/Berlin", resolvedDe.timeZoneId)
+        assertEquals("de-DE", resolvedDe.jsLocaleTag)
+
+        SystemVpnStateHolder.update {
+            it.copy(
+                phase = SystemVpnPhase.DISCONNECTED,
+                countryCode = "",
+                city = "",
+                timeZoneId = "",
+                exitIp = ""
+            )
+        }
+        LiveExitGeoRegistry.clearForTests()
+    }
+
+    @Test
+    fun `early head shim and fingerprint shim harden iframes dst timezone and firefox client hints`() {
+        val jpVm = VirtualDeviceEntity(
+            id = 55L,
+            name = "JP Browser",
+            personaCountry = "Japan",
+            personaCity = "Tokyo",
+            vpnEnabled = true,
+            vpnHost = "203.0.113.55",
+            vpnPort = 1080,
+            vpnProtocol = "SOCKS5",
+            browserSpoofEnabled = true
+        )
+        val html = "<!doctype html><html><head><title>Check</title></head><body></body></html>".toByteArray()
+        val headPatched = String(VmProxyNetworkPool.injectEarlyHeadShim(html, jpVm))
+        assertTrue(headPatched.contains("HTMLIFrameElement.prototype"))
+        assertTrue(headPatched.contains("calcOffsetMin"))
+        assertTrue(headPatched.contains("timeZoneName:'long'"))
+        assertTrue(headPatched.contains("mozRTCPeerConnection"))
+
+        val ffShim = buildFingerprintShimJs(
+            vm = jpVm,
+            ver = VirtualAndroidVersion.ANDROID_14,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.FIREFOX,
+            ua = buildUserAgent(jpVm, VirtualAndroidVersion.ANDROID_14, VirtualBrowserEngine.FIREFOX),
+            desktopMode = false
+        )
+        assertTrue(ffShim.contains("HTMLIFrameElement.prototype"))
+        assertTrue(ffShim.contains("calcOffsetMin"))
+        assertTrue(ffShim.contains("'userAgentData', () => undefined"))
+
+        val ffHeaders = buildBrowserClientHints(jpVm, VirtualAndroidVersion.ANDROID_14, VirtualBrowserEngine.FIREFOX)
+        assertFalse(ffHeaders.containsKey("Sec-CH-UA"))
+        assertTrue(ffHeaders.containsKey("Accept-Language"))
+
+        val chromeHeaders = buildBrowserClientHints(jpVm, VirtualAndroidVersion.ANDROID_14, VirtualBrowserEngine.CHROME)
+        assertTrue(chromeHeaders.containsKey("Sec-CH-UA"))
+
+        assertTrue(VmProxyNetworkPool.isInlineScriptAllowedByCsp(null))
+        assertTrue(VmProxyNetworkPool.isInlineScriptAllowedByCsp("upgrade-insecure-requests; frame-ancestors 'self'"))
+        assertTrue(VmProxyNetworkPool.isInlineScriptAllowedByCsp("script-src 'self' 'unsafe-inline'"))
+        assertFalse(VmProxyNetworkPool.isInlineScriptAllowedByCsp("default-src 'self'; script-src 'self'"))
+    }
+
+    @Test
+    fun `worldwide geo fallback conscrypt blocklist detection csp nonce and sdp scrub work cleanly`() {
+        LiveExitGeoRegistry.clearForTests()
+        SystemVpnStateHolder.update {
+            it.copy(
+                phase = SystemVpnPhase.DISCONNECTED,
+                countryCode = "",
+                city = "",
+                timeZoneId = "",
+                exitIp = ""
+            )
+        }
+
+        // Non-preset exit countries (e.g. BR, CH, PL) resolve authentic timezone & language instead of falling back to India
+        val brVm = VirtualDeviceEntity(
+            id = 61L,
+            name = "BR Profile",
+            personaCountry = "India",
+            vpnEnabled = true,
+            vpnProtocol = "SOCKS5",
+            vpnHost = "177.10.20.30",
+            vpnPort = 1080,
+            vpnExitIp = "177.10.20.30",
+            vpnExitCountry = "BR"
+        )
+        val brGeo = VirtualIdentityCatalog.resolveGeoTimezone(brVm)
+        assertEquals("BR", brGeo.countryCodeIso)
+        assertEquals("America/Sao_Paulo", brGeo.timeZoneId)
+        assertEquals("pt-BR", brGeo.jsLocaleTag)
+
+        val chGeo = VirtualIdentityCatalog.resolveGeoTimezone(brVm.copy(vpnExitCountry = "CH"))
+        assertEquals("CH", chGeo.countryCodeIso)
+        assertEquals("Europe/Zurich", chGeo.timeZoneId)
+        assertEquals("de-CH", chGeo.jsLocaleTag)
+
+        val plGeo = VirtualIdentityCatalog.resolveGeoTimezone(brVm.copy(vpnExitCountry = "PL"))
+        assertEquals("PL", plGeo.countryCodeIso)
+        assertEquals("Europe/Warsaw", plGeo.timeZoneId)
+        assertEquals("pl-PL", plGeo.jsLocaleTag)
+
+        // Conscrypt blocklist classifier matches only blocklist errors, not generic untrusted CA errors
+        val blockErr = javax.net.ssl.SSLHandshakeException(
+            "Chain validation failed"
+        ).apply {
+            initCause(java.security.cert.CertificateException("Certificate blocklisted by public key: EM DV TLS CA - G3B"))
+        }
+        val untrustedErr = java.security.cert.CertificateException("Trust anchor for certification path not found")
+        assertTrue(VmProxyNetworkPool.isConscryptBlocklistException(blockErr))
+        assertFalse(VmProxyNetworkPool.isConscryptBlocklistException(untrustedErr))
+
+        // CSP nonce extraction allows safe early <head> script injection on nonce-only CSP pages
+        val cspWithNonce = "default-src 'self'; script-src 'nonce-abcDEF123'"
+        val detected = VmProxyNetworkPool.extractCspNonce(cspWithNonce, "<html><head></head></html>")
+        assertEquals("abcDEF123", detected)
+        assertTrue(VmProxyNetworkPool.isInlineScriptAllowedByCsp(cspWithNonce, detected))
+
+        val headWithNonce = String(
+            VmProxyNetworkPool.injectEarlyHeadShim(
+                rawHtmlBytes = "<!doctype html><html><head><title>Whoer</title></head><body></body></html>".toByteArray(),
+                vm = brVm,
+                engine = VirtualBrowserEngine.CHROME,
+                desktopMode = false,
+                cspNonce = detected
+            )
+        )
+        assertTrue(headWithNonce.contains("<script nonce=\"abcDEF123\">"))
+        assertTrue(headWithNonce.contains("Linux armv8l"))
+        assertFalse(headWithNonce.contains("Linux armv81"))
+        assertTrue(headWithNonce.contains("scrubSdp"))
+
+        val chromeHeaders = buildBrowserClientHints(brVm, VirtualAndroidVersion.ANDROID_15, VirtualBrowserEngine.CHROME)
+        assertTrue(chromeHeaders["Sec-CH-UA"].orEmpty().contains("\"Not A(Brand\";v=\"99\""))
+        assertTrue(chromeHeaders["Accept-Language"].orEmpty().startsWith("pt-BR"))
+
+        val shim = buildFingerprintShimJs(
+            vm = brVm,
+            ver = VirtualAndroidVersion.ANDROID_15,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = buildUserAgent(brVm, VirtualAndroidVersion.ANDROID_15, VirtualBrowserEngine.CHROME)
+        )
+        assertTrue(shim.contains("Linux armv8l"))
+        assertFalse(shim.contains("Linux armv81"))
+        assertTrue(shim.contains("scrubSdp"))
+        assertTrue(shim.contains("__dsWorkerPatched"))
+        assertTrue(shim.contains("RTCSessionDescription"))
+    }
+
+    @Test
+    fun `whoer 100 hardening aligns samsung client hints desktop webgl worker tz shim and clean socks5 sorting`() {
+        BackgroundProxyPingPool.clearForTests()
+        val leakyHttpFast = VerifiedIpResult(
+            success = true,
+            endpoint = ParsedProxyEndpoint(VmVpnProtocol.HTTP, "198.51.100.1", 8080),
+            exitIp = "198.51.100.1",
+            countryCode = "US",
+            isCleanAnonymity = false,
+            latencyMs = 22
+        )
+        val cleanHttp = VerifiedIpResult(
+            success = true,
+            endpoint = ParsedProxyEndpoint(VmVpnProtocol.HTTP, "198.51.100.2", 8080),
+            exitIp = "198.51.100.2",
+            countryCode = "US",
+            isCleanAnonymity = true,
+            latencyMs = 35
+        )
+        val cleanSocks5 = VerifiedIpResult(
+            success = true,
+            endpoint = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.3", 1080),
+            exitIp = "198.51.100.3",
+            countryCode = "US",
+            isCleanAnonymity = true,
+            latencyMs = 88
+        )
+        BackgroundProxyPingPool.recordVerifiedNodes(listOf(leakyHttpFast, cleanHttp, cleanSocks5))
+        val topUs = BackgroundProxyPingPool.getTopNodesForCountry("US")
+        // SOCKS5 comes first (clean + encrypted tunnel), then clean HTTP, and leaky Via HTTP is last despite 22ms ping
+        assertEquals(listOf("198.51.100.3", "198.51.100.2", "198.51.100.1"), topUs.map { it.exitIp })
+        BackgroundProxyPingPool.clearForTests()
+
+        val usVm = VirtualDeviceEntity(
+            id = 72L,
+            name = "US Galaxy",
+            personaCountry = "United States",
+            personaCity = "New York",
+            vpnEnabled = true,
+            vpnProtocol = "SOCKS5",
+            vpnHost = "198.51.100.3",
+            vpnPort = 1080,
+            vpnExitIp = "198.51.100.3",
+            vpnExitCountry = "US",
+            gpuVendor = "Qualcomm",
+            gpuRenderer = "Adreno (TM) 830",
+            browserSpoofEnabled = true
+        )
+
+        val samsungHeaders = buildBrowserClientHints(usVm, VirtualAndroidVersion.ANDROID_15, VirtualBrowserEngine.SAMSUNG)
+        assertTrue(samsungHeaders["Sec-CH-UA"].orEmpty().contains("\"Chromium\";v=\"125\""))
+
+        // Desktop mode swaps mobile Adreno GPU to Desktop Intel/Mesa WebGL in both early head & runtime shims
+        val earlyDesktopHtml = String(
+            VmProxyNetworkPool.injectEarlyHeadShim(
+                rawHtmlBytes = "<!doctype html><html><head></head><body></body></html>".toByteArray(),
+                vm = usVm,
+                engine = VirtualBrowserEngine.CHROME,
+                desktopMode = true
+            )
+        )
+        assertTrue(earlyDesktopHtml.contains("Mesa Intel(R) Graphics"))
+        assertFalse(earlyDesktopHtml.contains("Adreno (TM) 830"))
+        assertTrue(earlyDesktopHtml.contains("__dsWorkerPatched"))
+        assertTrue(earlyDesktopHtml.contains("hourCycle:'h23'"))
+        assertTrue(earlyDesktopHtml.contains("RTCSessionDescription"))
+
+        val runtimeDesktopShim = buildFingerprintShimJs(
+            vm = usVm,
+            ver = VirtualAndroidVersion.ANDROID_15,
+            res = ResolutionPreset.FHD_1080,
+            engine = VirtualBrowserEngine.CHROME,
+            ua = buildUserAgent(usVm, VirtualAndroidVersion.ANDROID_15, VirtualBrowserEngine.CHROME, desktopMode = true),
+            desktopMode = true
+        )
+        assertTrue(runtimeDesktopShim.contains("Mesa Intel(R) Graphics"))
+        assertFalse(runtimeDesktopShim.contains("Adreno (TM) 830"))
+        assertTrue(runtimeDesktopShim.contains("__dsWorkerPatched"))
+        assertTrue(runtimeDesktopShim.contains("hourCycle: 'h23'"))
+    }
+
+    @Test
+    fun `composite quality ranking prioritizes mbps speed and stability alongside ping`() {
+        BackgroundProxyPingPool.clearForTests()
+        val slowUnstable = VerifiedIpResult(
+            success = true,
+            endpoint = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.11", 1080),
+            exitIp = "198.51.100.11",
+            countryCode = "GB",
+            latencyMs = 180,
+            isCleanAnonymity = true,
+            throughputMbps = 0.4,
+            stabilityScore = 30,
+            consecutivePasses = 1,
+            failCount = 3
+        )
+        val fastStable = VerifiedIpResult(
+            success = true,
+            endpoint = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.12", 1080),
+            exitIp = "198.51.100.12",
+            countryCode = "GB",
+            latencyMs = 310,
+            isCleanAnonymity = true,
+            throughputMbps = 18.5,
+            stabilityScore = 94,
+            consecutivePasses = 5,
+            failCount = 0
+        )
+        val midStable = VerifiedIpResult(
+            success = true,
+            endpoint = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.13", 1080),
+            exitIp = "198.51.100.13",
+            countryCode = "GB",
+            latencyMs = 450,
+            isCleanAnonymity = true,
+            throughputMbps = 6.2,
+            stabilityScore = 80,
+            consecutivePasses = 3,
+            failCount = 0
+        )
+        val sorted = BackgroundProxyPingPool.sortByPingAndAnonymity(listOf(slowUnstable, midStable, fastStable))
+        assertEquals(listOf("198.51.100.12", "198.51.100.13", "198.51.100.11"), sorted.map { it.exitIp })
+
+        BackgroundProxyPingPool.recordVerifiedNodes(listOf(slowUnstable, fastStable))
+        BackgroundProxyPingPool.markNodeFailed("198.51.100.12", 1080, hardDrop = true)
+        assertTrue(BackgroundProxyPingPool.isNodeBlacklisted("198.51.100.12", 1080))
+        val fallback = BackgroundProxyPingPool.pickBestCachedFallbackForCountry("GB")
+        assertEquals("198.51.100.11", fallback?.exitIp)
+        // Re-verifying blacklisted node removes it only when explicitly passed again
+        assertNull(BackgroundProxyPingPool.pickBestCachedFallbackForCountry("GB", excludeHostPorts = setOf("198.51.100.11:1080")))
+
+        val snap = BackgroundPoolSnapshot(
+            isScanning = false,
+            totalLiveNodes = 2,
+            liveCountByCountry = mapOf("GB" to 2),
+            bestPingByCountry = mapOf("GB" to 190),
+            bestMbpsByCountry = mapOf("GB" to 18.5)
+        )
+        assertTrue(snap.summaryBadgeText().contains("18.5Mb"))
+        assertTrue(snap.summaryBadgeText().contains("190ms"))
+        BackgroundProxyPingPool.clearForTests()
+    }
+
+    @Test
+    fun `bounded lru client cache prevents unbounded growth and endpoint eviction works`() {
+        VmProxyNetworkPool.evictAllConnectionPools()
+        for (i in 1..30) {
+            val ep = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "203.0.113.$i", 1080)
+            VmProxyNetworkPool.clientForEndpoint(ep, timeoutSec = 4L, syncCookies = false)
+        }
+        assertTrue(VmProxyNetworkPool.cachedClientCountForTests() <= 20)
+        VmProxyNetworkPool.evictEndpointClient("203.0.113.30", 1080)
+        assertTrue(VmProxyNetworkPool.cachedClientCountForTests() <= 19)
+        VmProxyNetworkPool.evictAllConnectionPools()
+        assertEquals(0, VmProxyNetworkPool.cachedClientCountForTests())
+    }
+
+    @Test
+    fun `same country failover signature avoids hard reload while country change reloads`() {
+        val baseVm = VirtualDeviceEntity(
+            id = 88L,
+            name = "UK Test",
+            personaCountry = "United Kingdom",
+            personaCity = "London",
+            vpnEnabled = true,
+            vpnProtocol = "SOCKS5",
+            vpnHost = "176.35.25.216",
+            vpnPort = 1080,
+            vpnExitIp = "176.35.25.216",
+            vpnExitCountry = "GB"
+        )
+        val sameCountryBackup = baseVm.copy(
+            vpnHost = "185.44.10.22",
+            vpnPort = 1085,
+            vpnExitIp = "185.44.10.22",
+            vpnExitCountry = "GB"
+        )
+        val differentCountry = baseVm.copy(
+            vpnHost = "198.51.100.44",
+            vpnPort = 1080,
+            vpnExitIp = "198.51.100.44",
+            vpnExitCountry = "US"
+        )
+
+        val sigBase = vmFingerprintSignature(baseVm, VirtualBrowserEngine.CHROME, desktopMode = false)
+        val sigSame = vmFingerprintSignature(sameCountryBackup, VirtualBrowserEngine.CHROME, desktopMode = false)
+        val sigDiff = vmFingerprintSignature(differentCountry, VirtualBrowserEngine.CHROME, desktopMode = false)
+
+        // Same-country failover updates endpoint signature softly without triggering full WebView cache clear/reload
+        assertTrue(sigBase != sigSame)
+        assertFalse(shouldHardReloadWebView(sigBase, sigSame))
+        // Changing country still forces a hard reload so timezone/locale headers realign immediately
+        assertTrue(shouldHardReloadWebView(sigBase, sigDiff))
+
+        LiveVmProxyEndpointRegistry.clearForTests()
+        val backupEp = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "185.44.10.22", 1085)
+        LiveVmProxyEndpointRegistry.record(88L, backupEp, "185.44.10.22")
+        val resolved = LiveVmProxyEndpointRegistry.resolveEffectiveVm(baseVm)
+        assertEquals("185.44.10.22", resolved.vpnHost)
+        assertEquals(1085, resolved.vpnPort)
+        assertEquals("185.44.10.22", resolved.vpnExitIp)
+        assertEquals("United Kingdom", resolved.personaCountry)
+        LiveVmProxyEndpointRegistry.clearForTests()
+    }
+
+    @Test
+    fun `vpngate composite ranking favors high speed and stability over marginally lower ping`() {
+        val dummyOvpn = ParsedOvpnConfig("198.51.100.1", 443, true, "AES-256-GCM", "SHA256", "", "", "", false)
+        val slowWeak = VpnGateServer(
+            hostName = "weak-uk",
+            ip = "198.51.100.1",
+            score = 5000L,
+            pingMs = 60,
+            speedMbps = 2,
+            countryLong = "United Kingdom",
+            countryShort = "GB",
+            sessions = 40,
+            ovpnBase64 = "",
+            parsedConfig = dummyOvpn
+        )
+        val fastStrong = VpnGateServer(
+            hostName = "strong-uk",
+            ip = "198.51.100.2",
+            score = 800_000L,
+            pingMs = 75,
+            speedMbps = 120,
+            countryLong = "United Kingdom",
+            countryShort = "GB",
+            sessions = 12,
+            ovpnBase64 = "",
+            parsedConfig = dummyOvpn
+        )
+        val ranked = OpenSourceVpnProviders.rankVpnGateServers(listOf(slowWeak, fastStrong), "GB")
+        assertEquals("strong-uk", ranked.first().hostName)
     }
 }

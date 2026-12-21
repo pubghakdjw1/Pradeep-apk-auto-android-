@@ -111,6 +111,7 @@ import com.example.viewmodel.BootPhase
 import com.example.viewmodel.DroidSpaceUiState
 import com.example.viewmodel.RuntimeOsState
 import com.example.viewmodel.WorkerStatus
+import com.example.network.LiveExitGeoRegistry
 import kotlinx.coroutines.flow.SharedFlow
 
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
@@ -1888,6 +1889,8 @@ private fun MultiBackgroundWebViewRunner(
 
     val latestSyncAll = rememberUpdatedState(syncAllEnabled)
     val latestSyncMode = rememberUpdatedState(syncInputMode)
+    val liveExitGeoVersion by LiveExitGeoRegistry.version.collectAsStateWithLifecycle()
+    val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
 
     Box(modifier = Modifier.size(1.dp).clipToBounds()) {
         backgroundBrowserVms.take(staggeredLimit).forEach { bgVm ->
@@ -1902,7 +1905,17 @@ private fun MultiBackgroundWebViewRunner(
             }
             val desktopMode = rt.browserDesktopMode
             val ver = VirtualAndroidVersion.fromApi(bgVm.androidVersionApi)
-            val headers = remember(bgVm, ver, engine, desktopMode) {
+            val headers = remember(
+                bgVm,
+                ver,
+                engine,
+                desktopMode,
+                liveExitGeoVersion,
+                systemVpnState.phase,
+                systemVpnState.exitIp,
+                systemVpnState.countryCode,
+                systemVpnState.timeZoneId
+            ) {
                 if (!bgVm.browserSpoofEnabled && !desktopMode) emptyMap()
                 else buildBrowserClientHints(bgVm, ver, engine, desktopMode)
             }
@@ -1931,7 +1944,16 @@ private fun MultiBackgroundWebViewRunner(
                 }
             }
 
-            LaunchedEffect(bgVm, engine, desktopMode) {
+            LaunchedEffect(
+                bgVm,
+                engine,
+                desktopMode,
+                liveExitGeoVersion,
+                systemVpnState.phase,
+                systemVpnState.exitIp,
+                systemVpnState.countryCode,
+                systemVpnState.timeZoneId
+            ) {
                 webViewPool.syncAllTabsForVm(bgVm, engine, desktopMode)
             }
 

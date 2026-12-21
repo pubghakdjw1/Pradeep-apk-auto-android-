@@ -39,6 +39,10 @@ data class SystemVpnState(
     val serverLabel: String = "",
     val countryCode: String = "",
     val countryName: String = "",
+    val city: String = "",
+    val timeZoneId: String = "",
+    val latitude: Double? = null,
+    val longitude: Double? = null,
     val exitIp: String = "",
     val latencyMs: Int = 0,
     val warpActive: Boolean = false,
@@ -353,6 +357,12 @@ class DroidSpaceVpnService : VpnService() {
                         .setMtu(1280)
                         .addAddress(localV4, 32)
                         .addRoute("0.0.0.0", 0)
+                        .apply {
+                            runCatching {
+                                addAddress("fd00:10:66::2", 128)
+                                addRoute("::", 0)
+                            }
+                        }
                         .addDnsServer("1.1.1.1")
                         .addDnsServer("1.0.0.1")
                 },
@@ -390,12 +400,17 @@ class DroidSpaceVpnService : VpnService() {
                     serverLabel = "WARP ${cfg.endpointHost}:${cfg.endpointPort}",
                     countryCode = cc,
                     countryName = cname,
+                    city = probe.city,
+                    timeZoneId = probe.timeZoneId,
+                    latitude = probe.latitude,
+                    longitude = probe.longitude,
                     exitIp = verifiedIp,
                     latencyMs = latency,
                     warpActive = probe.warpActive || probe.success,
                     statusDetail = "Connected · Cloudflare WARP ($cc) · $verifiedIp · ${latency}ms"
                 )
             }
+            VmProxyNetworkPool.evictAllConnectionPools()
             updateNotification("WARP Active ($cc) · $verifiedIp")
             return true
         }
@@ -652,7 +667,14 @@ class DroidSpaceVpnService : VpnService() {
                     .setMtu(1400)
                     .addAddress(push.localIp, push.prefixLength)
                     .addRoute("0.0.0.0", 0)
-                push.dnsServers.take(2).forEach { dns ->
+                    .apply {
+                        runCatching {
+                            addAddress("fd00:10:66::2", 128)
+                            addRoute("::", 0)
+                        }
+                    }
+                val dnsServers = push.dnsServers.filter { it.isNotBlank() }.ifEmpty { listOf("1.1.1.1", "8.8.8.8") }
+                dnsServers.take(2).forEach { dns ->
                     runCatching { b.addDnsServer(dns) }
                 }
                 b
@@ -692,12 +714,17 @@ class DroidSpaceVpnService : VpnService() {
                 serverLabel = serverLabel,
                 countryCode = finalCc,
                 countryName = finalCountryName,
+                city = probe.city,
+                timeZoneId = probe.timeZoneId,
+                latitude = probe.latitude,
+                longitude = probe.longitude,
                 exitIp = finalIp,
                 latencyMs = latency,
                 warpActive = false,
                 statusDetail = "Connected · ${provider.shortLabel} $finalCountryName ($finalCc) · $finalIp · ${latency}ms"
             )
         }
+        VmProxyNetworkPool.evictAllConnectionPools()
         updateNotification("${provider.shortLabel} ($finalCc) · $finalIp")
         return true
     }
@@ -707,6 +734,7 @@ class DroidSpaceVpnService : VpnService() {
         wgSession = null
         runCatching { ovpnSession?.stop() }
         ovpnSession = null
+        VmProxyNetworkPool.evictAllConnectionPools()
     }
 
     private fun stopActiveTunnels(status: String) {
@@ -719,6 +747,10 @@ class DroidSpaceVpnService : VpnService() {
                 serverLabel = "",
                 countryCode = "",
                 countryName = "",
+                city = "",
+                timeZoneId = "",
+                latitude = null,
+                longitude = null,
                 latencyMs = 0,
                 warpActive = false,
                 statusDetail = status
