@@ -41,6 +41,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.DataInputStream
 import java.io.EOFException
+import java.io.File
 import java.io.FilterInputStream
 import java.io.IOException
 import java.io.InputStream
@@ -57,9 +58,11 @@ import java.security.cert.CertificateException
 import java.security.cert.CertificateFactory
 import java.security.cert.PKIXParameters
 import java.security.cert.X509Certificate
+import java.util.Collections
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicBoolean
+import java.util.concurrent.atomic.AtomicInteger
 import javax.net.SocketFactory
 import javax.net.ssl.SSLContext
 import javax.net.ssl.SSLSocketFactory
@@ -554,21 +557,37 @@ class Socks5AuthSocketFactory(
 
 object VmProxyNetworkPool {
     const val TUNNEL_ERROR_HEADER = "X-DroidSpace-Tunnel-Error"
-    private const val MAX_CACHED_CLIENTS = 20
+    const val VPN_GATE_HEADER = "X-DroidSpace-Vpn-Gate"
+    private const val MAX_ACTIVE_CLIENTS = 28
+    private const val MAX_PROBE_CLIENTS = 16
     private const val MAX_HTML_BUFFER_BYTES = 4 * 1024 * 1024
     private const val MAX_BRIDGE_BUFFER_BYTES = 6 * 1024 * 1024
 
-    // Single shared Dispatcher prevents unbounded thread creation when cycling through dead free proxies
-    private val sharedDispatcher = Dispatcher().apply {
-        maxRequests = 48
+    // Dedicated dispatchers keep background proxy scanning from starving live VM WebView traffic
+    private val activeTrafficDispatcher = Dispatcher().apply {
+        maxRequests = 96
+        maxRequestsPerHost = 24
+    }
+
+    private val probeDispatcher = Dispatcher().apply {
+        maxRequests = 40
         maxRequestsPerHost = 12
     }
 
-    // Bounded LRU map of OkHttpClients so dead endpoints are evicted & pools closed automatically
+    // Separate bounded LRU client maps so background probe churn NEVER evicts live VM sockets
     private val clientsLock = Any()
-    private val clients = object : LinkedHashMap<String, OkHttpClient>(24, 0.75f, true) {
+    private val activeClients = object : LinkedHashMap<String, OkHttpClient>(32, 0.75f, true) {
         override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean {
-            if (size > MAX_CACHED_CLIENTS && eldest != null) {
+            if (size > MAX_ACTIVE_CLIENTS && eldest != null) {
+                runCatching { eldest.value.connectionPool.evictAll() }
+                return true
+            }
+            return false
+        }
+    }
+    private val probeClients = object : LinkedHashMap<String, OkHttpClient>(20, 0.75f, true) {
+        override fun removeEldestEntry(eldest: MutableMap.MutableEntry<String, OkHttpClient>?): Boolean {
+            if (size > MAX_PROBE_CLIENTS && eldest != null) {
                 runCatching { eldest.value.connectionPool.evictAll() }
                 return true
             }
@@ -579,21 +598,97 @@ object VmProxyNetworkPool {
     @Volatile
     var onInlineFailoverSwitched: ((LiveFailoverEvent) -> Unit)? = null
 
-    internal fun cachedClientCountForTests(): Int = synchronized(clientsLock) { clients.size }
+    internal fun cachedClientCountForTests(): Int =
+        synchronized(clientsLock) { activeClients.size + probeClients.size }
+
+    internal fun cachedActiveClientCountForTests(): Int =
+        synchronized(clientsLock) { activeClients.size }
+
+    internal fun cachedProbeClientCountForTests(): Int =
+        synchronized(clientsLock) { probeClients.size }
+
+    internal fun containsActiveClientForTests(host: String, port: Int): Boolean {
+        val needle = ":${host.trim()}:$port:"
+        return synchronized(clientsLock) { activeClients.keys.any { it.contains(needle) } }
+    }
 
     fun evictEndpointClient(host: String, port: Int) {
         val cleanHost = host.trim()
         if (cleanHost.isEmpty() || port <= 0) return
         val needle = ":$cleanHost:$port:"
         synchronized(clientsLock) {
-            val iter = clients.entries.iterator()
-            while (iter.hasNext()) {
-                val entry = iter.next()
-                if (entry.key.contains(needle)) {
-                    runCatching { entry.value.connectionPool.evictAll() }
-                    iter.remove()
+            listOf(activeClients, probeClients).forEach { pool ->
+                val iter = pool.entries.iterator()
+                while (iter.hasNext()) {
+                    val entry = iter.next()
+                    if (entry.key.contains(needle)) {
+                        runCatching { entry.value.connectionPool.evictAll() }
+                        iter.remove()
+                    }
                 }
             }
+        }
+    }
+
+    internal fun buildVpnGateBlockedPayload(
+        lockedIso: String,
+        statusDetail: String,
+        isMainFrame: Boolean
+    ): Pair<Map<String, String>, String> {
+        val safeIso = lockedIso.trim().uppercase().ifBlank { "VPN" }.replace("<", "&lt;")
+        val safeDetail = statusDetail.ifBlank { "Securing verified $safeIso tunnel before opening sites..." }
+            .replace("<", "&lt;")
+        if (!isMainFrame) {
+            return mapOf(
+                "Cache-Control" to "no-store",
+                VPN_GATE_HEADER to "waiting"
+            ) to ""
+        }
+        val html = """
+            <!doctype html><html><head><meta name="viewport" content="width=device-width,initial-scale=1"/></head>
+            <body style="margin:0;background:#070d18;color:#e2e8f0;font-family:sans-serif;display:flex;align-items:center;justify-content:center;min-height:100vh;padding:20px;box-sizing:border-box;">
+              <div style="max-width:360px;width:100%;background:#0f172a;border:1px solid #1e293b;border-radius:16px;padding:20px;text-align:center;">
+                <div style="font-size:12px;font-weight:700;letter-spacing:1px;color:#38bdf8;margin-bottom:8px;">REAL-IP KILL-SWITCH ON</div>
+                <h3 style="margin:0 0 8px 0;color:#f8fafc;">Securing $safeIso VPN...</h3>
+                <p style="margin:0;font-size:13px;line-height:1.45;color:#94a3b8;">$safeDetail</p>
+                <p style="margin:12px 0 0 0;font-size:12px;color:#34d399;">Your real IP is blocked. This page loads automatically once connected.</p>
+              </div>
+            </body></html>
+        """.trimIndent()
+        return mapOf(
+            "Cache-Control" to "no-store",
+            VPN_GATE_HEADER to "waiting:$safeIso"
+        ) to html
+    }
+
+    /**
+     * Strict Real-IP Kill-Switch placeholder response returned whenever a VM has no active
+     * VPN/proxy route and the user has NOT explicitly allowed direct host traffic.
+     */
+    fun buildVpnGateBlockedResponse(
+        lockedIso: String,
+        statusDetail: String,
+        isMainFrame: Boolean
+    ): WebResourceResponse {
+        val (headers, html) = buildVpnGateBlockedPayload(lockedIso, statusDetail, isMainFrame)
+        return if (!isMainFrame) {
+            WebResourceResponse(
+                "text/plain",
+                "utf-8",
+                503,
+                "VPN Gate Active",
+                headers,
+                ByteArrayInputStream(ByteArray(0))
+            )
+        } else {
+            WebResourceResponse(
+                "text/html",
+                "utf-8",
+                503,
+                "VPN Gate Active",
+                headers,
+                ByteArrayInputStream(html.toByteArray(StandardCharsets.UTF_8))
+            )
         }
     }
 
@@ -749,10 +844,14 @@ object VmProxyNetworkPool {
     fun evictAllConnectionPools() {
         runCatching { directClient.connectionPool.evictAll() }
         synchronized(clientsLock) {
-            clients.values.forEach { client ->
+            activeClients.values.forEach { client ->
                 runCatching { client.connectionPool.evictAll() }
             }
-            clients.clear()
+            activeClients.clear()
+            probeClients.values.forEach { client ->
+                runCatching { client.connectionPool.evictAll() }
+            }
+            probeClients.clear()
         }
     }
 
@@ -849,13 +948,15 @@ object VmProxyNetworkPool {
         syncCookies: Boolean = true
     ): OkHttpClient {
         val key = "${endpoint.protocol.key}:${endpoint.host.trim()}:${endpoint.port}:${endpoint.username}:${endpoint.password}:$timeoutSec:$syncCookies"
+        val targetPool = if (syncCookies) activeClients else probeClients
+        val targetDispatcher = if (syncCookies) activeTrafficDispatcher else probeDispatcher
         synchronized(clientsLock) {
-            clients[key]?.let { return it }
+            targetPool[key]?.let { return it }
         }
         val builder = OkHttpClient.Builder()
-            .dispatcher(sharedDispatcher)
-            .connectionPool(ConnectionPool(6, 2, TimeUnit.MINUTES))
-            .retryOnConnectionFailure(true)
+            .dispatcher(targetDispatcher)
+            .connectionPool(ConnectionPool(if (syncCookies) 6 else 2, 2, TimeUnit.MINUTES))
+            .retryOnConnectionFailure(syncCookies)
             .connectTimeout(timeoutSec.coerceIn(3L, 18L), TimeUnit.SECONDS)
             .readTimeout((timeoutSec + 4L).coerceIn(5L, 22L), TimeUnit.SECONDS)
             .writeTimeout(14, TimeUnit.SECONDS)
@@ -922,7 +1023,7 @@ object VmProxyNetworkPool {
         }
         val built = builder.build()
         return synchronized(clientsLock) {
-            clients[key] ?: built.also { clients[key] = it }
+            targetPool[key] ?: built.also { targetPool[key] = it }
         }
     }
 
@@ -951,9 +1052,32 @@ object VmProxyNetworkPool {
         return IdentityCountry.fromNameOrCode(vm.personaCountry).isoAlpha2
     }
 
+    internal fun isHardProxyFailure(error: Throwable?): Boolean {
+        if (error == null) return false
+        val msg = error.message.orEmpty()
+        val className = error::class.java.simpleName
+        // Pure read/socket timeouts from a slow target website are transient — do not permanently kill a good node
+        val isPureTimeout = (className.contains("Timeout", ignoreCase = true) || msg.contains("timeout", ignoreCase = true) || msg.contains("timed out", ignoreCase = true)) &&
+            !msg.contains("failed to connect", ignoreCase = true) &&
+            !msg.contains("refused", ignoreCase = true)
+        if (isPureTimeout) return false
+        return msg.contains("failed to connect", ignoreCase = true) ||
+            msg.contains("refused", ignoreCase = true) ||
+            msg.contains("blocklisted", ignoreCase = true) ||
+            msg.contains("SOCKS", ignoreCase = true) ||
+            msg.contains("reset", ignoreCase = true) ||
+            msg.contains("Certificate", ignoreCase = true) ||
+            msg.contains("unreachable", ignoreCase = true) ||
+            msg.contains("No route", ignoreCase = true) ||
+            msg.contains("SSL", ignoreCase = true) ||
+            msg.contains("Handshake", ignoreCase = true) ||
+            msg.contains("EOF", ignoreCase = true) ||
+            msg.contains("broken pipe", ignoreCase = true)
+    }
+
     /**
      * Executes an OkHttp request through the VM's active endpoint, and on any proxy/socket/SSL
-     * drop seamlessly fails over inline (up to 2 hops) to pre-warmed live backup nodes in the
+     * drop seamlessly fails over inline (up to 4 hops) to pre-warmed live backup nodes in the
      * EXACT SAME country so the user never sees a tunnel error flash.
      */
     private fun executeWithSameCountryFailover(
@@ -976,7 +1100,7 @@ object VmProxyNetworkPool {
         var lastError: Exception? = null
         var switchedResult: VerifiedIpResult? = null
 
-        val maxHops = if (isLocalOrbotEndpoint(currentEndpoint)) 1 else 3
+        val maxHops = if (isLocalOrbotEndpoint(currentEndpoint)) 1 else 4
         for (hop in 0 until maxHops) {
             val hostPort = "${currentEndpoint.host}:${currentEndpoint.port}"
             triedHostPorts += hostPort
@@ -1003,14 +1127,7 @@ object VmProxyNetworkPool {
                 return resp to effectiveVm
             } catch (e: Exception) {
                 lastError = e
-                // Only one quick transient retry on hop 0 if it wasn't a hard connect refusal/blocklist
-                val msg = e.message.orEmpty()
-                val isHardDrop = msg.contains("failed to connect", ignoreCase = true) ||
-                    msg.contains("refused", ignoreCase = true) ||
-                    msg.contains("blocklisted", ignoreCase = true) ||
-                    msg.contains("SOCKS", ignoreCase = true) ||
-                    msg.contains("reset", ignoreCase = true) ||
-                    msg.contains("Certificate", ignoreCase = true)
+                val isHardDrop = isHardProxyFailure(e)
                 if (hop == 0 && !isHardDrop) {
                     runCatching {
                         val retryResp = client.newCall(buildReq()).execute()
@@ -1022,10 +1139,13 @@ object VmProxyNetworkPool {
                     }.onFailure { lastError = it as? Exception ?: e }
                 }
 
-                // Mark node dead in pool & evict its client sockets so it's never reused during TTL
-                evictEndpointClient(currentEndpoint.host, currentEndpoint.port)
+                val effectiveHardDrop = isHardProxyFailure(lastError)
+                if (effectiveHardDrop) {
+                    evictEndpointClient(currentEndpoint.host, currentEndpoint.port)
+                }
                 if (isLocalOrbotEndpoint(currentEndpoint)) break
-                BackgroundProxyPingPool.markNodeFailed(currentEndpoint.host, currentEndpoint.port, hardDrop = true)
+                // Only hard-blacklist confirmed dead sockets/cert issues; transient timeouts get soft tracking
+                BackgroundProxyPingPool.markNodeFailed(currentEndpoint.host, currentEndpoint.port, hardDrop = effectiveHardDrop)
 
                 if (hop + 1 >= maxHops) break
                 val backup = BackgroundProxyPingPool.pickBestCachedFallbackForCountry(
@@ -1564,11 +1684,17 @@ object VmProxyHealthService {
         "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks5.txt" to VmVpnProtocol.SOCKS5,
         "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/socks4.txt" to VmVpnProtocol.SOCKS4,
         "https://raw.githubusercontent.com/monosans/proxy-list/main/proxies/http.txt" to VmVpnProtocol.HTTP,
+        "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/socks5.txt" to VmVpnProtocol.SOCKS5,
+        "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/socks4.txt" to VmVpnProtocol.SOCKS4,
+        "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/https.txt" to VmVpnProtocol.HTTPS,
+        "https://raw.githubusercontent.com/vakhov/fresh-proxy-list/master/http.txt" to VmVpnProtocol.HTTP,
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks5/data.txt" to VmVpnProtocol.SOCKS5,
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/socks4/data.txt" to VmVpnProtocol.SOCKS4,
+        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/protocols/http/data.txt" to VmVpnProtocol.HTTP,
         "https://api.openproxylist.xyz/socks5.txt" to VmVpnProtocol.SOCKS5,
         "https://api.openproxylist.xyz/socks4.txt" to VmVpnProtocol.SOCKS4,
         "https://api.openproxylist.xyz/http.txt" to VmVpnProtocol.HTTP,
-        "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt" to VmVpnProtocol.SOCKS5,
-        "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/all/data.txt" to VmVpnProtocol.HTTP
+        "https://raw.githubusercontent.com/hookzof/socks5_list/master/proxy.txt" to VmVpnProtocol.SOCKS5
     )
 
     fun normalizeCountryIso(rawCode: String?): String {
@@ -1615,27 +1741,38 @@ object VmProxyHealthService {
 
         val countrySpecific = if (iso != null) {
             val urls = listOf(
-                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=6000&country=$iso" to VmVpnProtocol.SOCKS5,
-                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=6000&country=$iso" to VmVpnProtocol.SOCKS4,
-                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=6000&country=$iso&anonymity=elite&ssl=yes" to VmVpnProtocol.HTTP,
-                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=7000&country=$iso" to VmVpnProtocol.HTTP,
+                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks5&timeout=7000&country=$iso" to VmVpnProtocol.SOCKS5,
+                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=socks4&timeout=7000&country=$iso" to VmVpnProtocol.SOCKS4,
+                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=7000&country=$iso&anonymity=elite&ssl=yes" to VmVpnProtocol.HTTP,
+                "https://api.proxyscrape.com/v2/?request=displayproxies&protocol=http&timeout=8000&country=$iso" to VmVpnProtocol.HTTP,
                 "https://cdn.jsdelivr.net/gh/proxifly/free-proxy-list@main/proxies/countries/$iso/data.txt" to VmVpnProtocol.HTTP,
                 "https://www.proxy-list.download/api/v1/get?type=socks5&country=$iso" to VmVpnProtocol.SOCKS5,
                 "https://www.proxy-list.download/api/v1/get?type=socks4&country=$iso" to VmVpnProtocol.SOCKS4,
+                "https://www.proxy-list.download/api/v1/get?type=https&country=$iso" to VmVpnProtocol.HTTPS,
                 "https://www.proxy-list.download/api/v1/get?type=http&country=$iso" to VmVpnProtocol.HTTP
             )
             coroutineScope {
-                val geonodeJob = async {
-                    semaphore.withPermit {
-                        runCatching {
-                            val req = Request.Builder()
-                                .url("https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&country=$iso")
-                                .get().build()
-                            VmProxyNetworkPool.directClient.newCall(req).execute().use { resp ->
-                                if (!resp.isSuccessful) emptyList()
-                                else parseGeonodeJson(resp.body?.string().orEmpty())
-                            }
-                        }.getOrDefault(emptyList())
+                val geonodeUrls = if (maxCandidates >= 150) {
+                    listOf(
+                        "https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&country=$iso",
+                        "https://proxylist.geonode.com/api/proxy-list?limit=100&page=2&sort_by=lastChecked&sort_type=desc&country=$iso"
+                    )
+                } else {
+                    listOf(
+                        "https://proxylist.geonode.com/api/proxy-list?limit=100&page=1&sort_by=lastChecked&sort_type=desc&country=$iso"
+                    )
+                }
+                val geonodeJobs = geonodeUrls.map { gUrl ->
+                    async {
+                        semaphore.withPermit {
+                            runCatching {
+                                val req = Request.Builder().url(gUrl).get().build()
+                                VmProxyNetworkPool.directClient.newCall(req).execute().use { resp ->
+                                    if (!resp.isSuccessful) emptyList()
+                                    else parseGeonodeJson(resp.body?.string().orEmpty())
+                                }
+                            }.getOrDefault(emptyList())
+                        }
                     }
                 }
                 val textJobs = urls.map { (feedUrl, protocol) ->
@@ -1651,7 +1788,7 @@ object VmProxyHealthService {
                         }
                     }
                 }
-                (geonodeJob.await() + textJobs.awaitAll().flatten())
+                (geonodeJobs.awaitAll().flatten() + textJobs.awaitAll().flatten())
                     .distinctBy { "${it.protocol.key}:${it.host}:${it.port}" }
             }
         } else {
@@ -1719,7 +1856,7 @@ object VmProxyHealthService {
     ): VerifiedIpResult = withContext(Dispatchers.IO) {
         val startMs = System.currentTimeMillis()
         try {
-            val client = VmProxyNetworkPool.clientForEndpoint(endpoint, timeoutSec = 4L, syncCookies = false)
+            val client = VmProxyNetworkPool.clientForEndpoint(endpoint, timeoutSec = 5L, syncCookies = false)
             // Phase 1: Fast HTTPS IP check (forces CONNECT TLS tunnel & reveals actual proxy exit IP)
             var resolvedIp = ""
             var geoJson: JSONObject? = null
@@ -1978,85 +2115,109 @@ object VmProxyHealthService {
         neededCount: Int,
         preferredCountryCode: String? = null,
         excludedExitIps: Set<String> = emptySet(),
-        strictCountryOnly: Boolean = false
+        strictCountryOnly: Boolean = false,
+        measureSpeed: Boolean = false,
+        onNodeVerified: ((VerifiedIpResult) -> Unit)? = null
     ): List<VerifiedIpResult> = withContext(Dispatchers.IO) {
         val targetIso = normalizeCountryIso(preferredCountryCode).takeIf { it.length == 2 }
         val (hostDirectIp, _) = verifyDirectHostIp()
         val candidates = fetchOpenSourceCandidates(
             preferredCountryIso = targetIso,
-            maxCandidates = (neededCount * 28).coerceIn(96, 240),
+            maxCandidates = (neededCount * 24).coerceIn(80, 240),
             strictCountryOnly = strictCountryOnly
         )
         if (candidates.isEmpty()) return@withContext emptyList()
 
-        val semaphore = Semaphore(24)
-        val verified = mutableListOf<VerifiedIpResult>()
-        val usedIps = HashSet<String>(excludedExitIps)
+        val semaphore = Semaphore(20)
+        val geoSem = Semaphore(6)
+        val usedIps = Collections.synchronizedSet(HashSet<String>(excludedExitIps))
         if (hostDirectIp.isNotBlank()) usedIps += hostDirectIp
+        val enriched = Collections.synchronizedList(mutableListOf<VerifiedIpResult>())
 
-        val scanTargetCount = if (targetIso != null) (neededCount * 3).coerceAtLeast(neededCount + 6) else neededCount
-        candidates.chunked(28).forEach { batch ->
-            if (verified.size >= scanTargetCount) return@forEach
+        val scanTargetCount = if (targetIso != null) (neededCount * 2).coerceAtLeast(neededCount + 3) else neededCount
+        val matchedCount = AtomicInteger(0)
+
+        for (batch in candidates.chunked(24)) {
+            if (matchedCount.get() >= neededCount && enriched.size >= scanTargetCount) break
             val results = coroutineScope {
                 batch.map { candidate ->
                     async {
                         semaphore.withPermit {
+                            if (BackgroundProxyPingPool.isNodeBlacklisted(candidate.host, candidate.port)) {
+                                return@withPermit null
+                            }
                             verifyProxy(candidate, blockedDirectIp = hostDirectIp)
                         }
                     }
-                }.awaitAll()
+                }.awaitAll().filterNotNull()
             }
-            results.filter { it.success && it.exitIp.isNotBlank() }
+            val liveBatch = results.filter { it.success && it.exitIp.isNotBlank() }
                 .sortedWith(
                     compareBy<VerifiedIpResult> { if (it.isCleanAnonymity) 0 else 1 }
                         .thenBy { if (it.endpoint.protocol == VmVpnProtocol.HTTP) 1 else 0 }
                         .thenBy { it.latencyMs }
                 )
-                .forEach { res ->
-                    if (verified.size < scanTargetCount && usedIps.add(res.exitIp)) {
-                        verified += res
-                    }
-                }
-        }
-
-        // Enrich country/city metadata via direct geo lookup for verified exit IPs
-        val geoSem = Semaphore(4)
-        val enriched = coroutineScope {
-            verified.map { item ->
-                async {
-                    geoSem.withPermit { enrichGeoForIp(item) }
-                }
-            }.awaitAll()
-        }
-
-        // Measure lightweight throughput (Mbps) on top country-matched candidates
-        val preRanked = rankAndFilterByCountry(
-            enriched = enriched,
-            targetIso = targetIso,
-            neededCount = neededCount.coerceAtLeast(1) + 4,
-            strictCountryOnly = strictCountryOnly
-        )
-        val speedSem = Semaphore(3)
-        val withSpeed = coroutineScope {
-            preRanked.mapIndexed { idx, item ->
-                async {
-                    if (idx < 8 && !BackgroundProxyPingPool.isNodeBlacklisted(item.endpoint.host, item.endpoint.port)) {
-                        speedSem.withPermit {
-                            val mbps = measureProxySpeedMbps(item.endpoint)
-                            item.copy(
-                                throughputMbps = mbps,
-                                lastVerifiedMs = System.currentTimeMillis()
-                            )
+                .filter { res -> usedIps.add(res.exitIp) }
+            if (liveBatch.isNotEmpty()) {
+                coroutineScope {
+                    liveBatch.map { item ->
+                        async {
+                            val geoItem = geoSem.withPermit {
+                                enrichGeoForIp(item).copy(lastVerifiedMs = System.currentTimeMillis())
+                            }
+                            enriched.add(geoItem)
+                            val itemIso = normalizeCountryIso(geoItem.countryCode)
+                            val isCountryMatch = targetIso == null || itemIso.equals(targetIso, ignoreCase = true)
+                            if (isCountryMatch) {
+                                matchedCount.incrementAndGet()
+                            }
+                            if (isCountryMatch || !strictCountryOnly) {
+                                onNodeVerified?.invoke(geoItem)
+                            }
                         }
-                    } else {
-                        item.copy(lastVerifiedMs = System.currentTimeMillis())
-                    }
+                    }.awaitAll()
                 }
-            }.awaitAll()
-        }.sortedWith(BackgroundProxyPingPool.anonymityFirstComparator)
+            }
+            if (targetIso != null && matchedCount.get() >= neededCount) break
+            if (targetIso == null && enriched.size >= neededCount) break
+        }
+
+        val enrichedList = synchronized(enriched) { enriched.toList() }
+        if (enrichedList.isEmpty()) return@withContext emptyList()
+
+        // Measure lightweight throughput (Mbps) only when requested (e.g. background scanner).
+        // Interactive VM launches skip this so VMs connect immediately without stalling.
+        val rankedPool = if (measureSpeed) {
+            val preRanked = rankAndFilterByCountry(
+                enriched = enrichedList,
+                targetIso = targetIso,
+                neededCount = neededCount.coerceAtLeast(1) + 4,
+                strictCountryOnly = strictCountryOnly
+            )
+            val speedSem = Semaphore(2)
+            coroutineScope {
+                preRanked.mapIndexed { idx, item ->
+                    async {
+                        if (idx < 6 && !BackgroundProxyPingPool.isNodeBlacklisted(item.endpoint.host, item.endpoint.port)) {
+                            speedSem.withPermit {
+                                val mbps = measureProxySpeedMbps(item.endpoint)
+                                item.copy(
+                                    throughputMbps = mbps,
+                                    lastVerifiedMs = System.currentTimeMillis()
+                                )
+                            }
+                        } else {
+                            item.copy(lastVerifiedMs = System.currentTimeMillis())
+                        }
+                    }
+                }.awaitAll()
+            }.sortedWith(BackgroundProxyPingPool.anonymityFirstComparator)
+        } else {
+            enrichedList.sortedWith(BackgroundProxyPingPool.anonymityFirstComparator)
+        }
 
         rankAndFilterByCountry(
-            enriched = withSpeed,
+            enriched = rankedPool,
             targetIso = targetIso,
             neededCount = neededCount,
             strictCountryOnly = strictCountryOnly
@@ -2126,19 +2287,23 @@ data class BackgroundPoolSnapshot(
                     else -> "$iso $cnt"
                 }
             }
-        return if (isScanning) "Live Pool: $topParts · Scanning..." else "Live Pool: $topParts"
+        return if (isScanning) "$totalLiveNodes ready ($topParts) · Scanning" else "$totalLiveNodes ready ($topParts)"
     }
 }
 
 /**
- * Continuous background proxy, speed (Mbps), stability & ping scanner:
- * - Starts automatically when the app opens.
- * - Tracks per-node uptime/stability, consecutive passes, failures, EMA ping, and Mbps speed.
- * - Maintains a dead-node TTL blocklist so dropped nodes are never re-selected immediately.
+ * Continuous, persistent background proxy, speed (Mbps), stability & ping pool:
+ * - Persists verified nodes & health stats to disk so reopening the app restores warm pools instantly.
+ * - Targets up to 50 healthy low-ping nodes per country for zero-wait instant country switching.
+ * - Differentiates transient timeouts from hard dead-socket/cert failures so good nodes stay alive.
  * - Serves instant same-country pre-warmed fallback nodes during inline tunnel failover.
  */
 object BackgroundProxyPingPool {
+    internal const val MAX_NODES_PER_COUNTRY = 50
+    private const val SOFT_COOLDOWN_MS = 45_000L
     private const val DEAD_NODE_TTL_MS = 5 * 60_000L
+    private const val INSTANT_FRESH_MAX_AGE_MS = 3 * 60_000L
+    private const val SAVE_DEBOUNCE_MS = 3_000L
 
     internal data class NodeHealthStats(
         val consecutivePasses: Int = 1,
@@ -2161,14 +2326,215 @@ object BackgroundProxyPingPool {
     private val poolByCountry = ConcurrentHashMap<String, List<VerifiedIpResult>>()
     private val healthByHostPort = ConcurrentHashMap<String, NodeHealthStats>()
     private val deadUntilByHostPort = ConcurrentHashMap<String, Long>()
+    private val urgentCountryQueue = java.util.concurrent.ConcurrentLinkedQueue<String>()
     private val _state = MutableStateFlow(BackgroundPoolSnapshot())
     val state: StateFlow<BackgroundPoolSnapshot> = _state.asStateFlow()
 
     private val started = AtomicBoolean(false)
+    private val pausedForInteractive = AtomicBoolean(false)
+    private val saveLock = Any()
     private var scannerJob: Job? = null
 
     @Volatile
+    private var persistenceFile: File? = null
+
+    @Volatile
+    private var lastSavedAtMs: Long = 0L
+
+    @Volatile
     private var cachedDirectHostIp: String = ""
+
+    fun setPausedForInteractiveConnect(paused: Boolean) {
+        pausedForInteractive.set(paused)
+    }
+
+    fun isPausedForInteractiveConnect(): Boolean = pausedForInteractive.get()
+
+    /**
+     * Request urgent background warming for a specific country (e.g. when a user selects
+     * a country whose pre-warmed node count is low).
+     */
+    fun warmCountryUrgent(countryIso: String) {
+        val norm = VmProxyHealthService.normalizeCountryIso(countryIso)
+        if (norm.length == 2 && !urgentCountryQueue.contains(norm)) {
+            urgentCountryQueue.add(norm)
+        }
+    }
+
+    /**
+     * Attaches a local disk file for persisting verified warm nodes across app restarts.
+     * Immediately restores any previously saved healthy nodes so country connect is instant on launch.
+     */
+    fun attachStorage(file: File) {
+        persistenceFile = file
+        loadFromStorage(file)
+    }
+
+    private fun escapeJson(raw: String): String {
+        val sb = StringBuilder(raw.length + 8)
+        for (ch in raw) {
+            when (ch) {
+                '\\' -> sb.append("\\\\")
+                '"' -> sb.append("\\\"")
+                '\n' -> sb.append("\\n")
+                '\r' -> sb.append("\\r")
+                '\t' -> sb.append("\\t")
+                else -> sb.append(ch)
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun unescapeJson(raw: String): String {
+        val sb = StringBuilder(raw.length)
+        var i = 0
+        while (i < raw.length) {
+            val ch = raw[i]
+            if (ch == '\\' && i + 1 < raw.length) {
+                when (raw[i + 1]) {
+                    '\\' -> sb.append('\\')
+                    '"' -> sb.append('"')
+                    'n' -> sb.append('\n')
+                    'r' -> sb.append('\r')
+                    't' -> sb.append('\t')
+                    else -> sb.append(raw[i + 1])
+                }
+                i += 2
+            } else {
+                sb.append(ch)
+                i++
+            }
+        }
+        return sb.toString()
+    }
+
+    private fun extractJsonString(obj: String, key: String): String {
+        val regex = Regex(""""$key"\s*:\s*"((?:\\.|[^"\\])*)"""")
+        return regex.find(obj)?.groupValues?.get(1)?.let { unescapeJson(it) }.orEmpty()
+    }
+
+    private fun extractJsonLong(obj: String, key: String): Long? {
+        val regex = Regex(""""$key"\s*:\s*(-?\d+)""")
+        return regex.find(obj)?.groupValues?.get(1)?.toLongOrNull()
+    }
+
+    private fun extractJsonDouble(obj: String, key: String): Double? {
+        val regex = Regex(""""$key"\s*:\s*(-?\d+(?:\.\d+)?)""")
+        return regex.find(obj)?.groupValues?.get(1)?.toDoubleOrNull()
+    }
+
+    private fun extractJsonBoolean(obj: String, key: String, default: Boolean): Boolean {
+        val regex = Regex(""""$key"\s*:\s*(true|false)""")
+        return regex.find(obj)?.groupValues?.get(1)?.toBooleanStrictOrNull() ?: default
+    }
+
+    /**
+     * Pure-JVM atomic JSON persistence (avoids Android org.json stubs during JVM unit tests).
+     */
+    internal fun saveToStorage(force: Boolean = false) {
+        val target = persistenceFile ?: return
+        val now = System.currentTimeMillis()
+        if (!force && (now - lastSavedAtMs) < SAVE_DEBOUNCE_MS) return
+        synchronized(saveLock) {
+            if (!force && (System.currentTimeMillis() - lastSavedAtMs) < SAVE_DEBOUNCE_MS) return
+            runCatching {
+                val sb = StringBuilder(4096)
+                sb.append("[\n")
+                var first = true
+                poolByCountry.entries.sortedBy { it.key }.forEach { (iso, list) ->
+                    list.take(MAX_NODES_PER_COUNTRY).forEach { item ->
+                        if (!first) sb.append(",\n")
+                        first = false
+                        val latPart = item.latitude?.toString() ?: "null"
+                        val lonPart = item.longitude?.toString() ?: "null"
+                        sb.append("""{"iso":"${escapeJson(iso)}","proto":"${escapeJson(item.endpoint.protocol.key)}","host":"${escapeJson(item.endpoint.host)}","port":${item.endpoint.port},"user":"${escapeJson(item.endpoint.username)}","pass":"${escapeJson(item.endpoint.password)}","ip":"${escapeJson(item.exitIp)}","cc":"${escapeJson(item.countryCode)}","cn":"${escapeJson(item.countryName)}","city":"${escapeJson(item.city)}","tz":"${escapeJson(item.timeZoneId)}","lat":$latPart,"lon":$lonPart,"clean":${item.isCleanAnonymity},"ping":${item.latencyMs},"mbps":${item.throughputMbps},"stab":${item.stabilityScore},"cp":${item.consecutivePasses},"fc":${item.failCount},"ts":${item.lastVerifiedMs}}""")
+                    }
+                }
+                sb.append("\n]")
+                target.parentFile?.mkdirs()
+                val tmp = File(target.parentFile, "${target.name}.tmp")
+                tmp.writeText(sb.toString(), StandardCharsets.UTF_8)
+                if (!tmp.renameTo(target)) {
+                    target.writeText(sb.toString(), StandardCharsets.UTF_8)
+                    tmp.delete()
+                }
+                lastSavedAtMs = System.currentTimeMillis()
+            }
+        }
+    }
+
+    internal fun loadFromStorage(file: File): Int {
+        if (!file.exists() || !file.isFile) return 0
+        return runCatching {
+            val raw = file.readText(StandardCharsets.UTF_8)
+            if (raw.isBlank()) return 0
+            val objRegex = Regex("""\{[^{}]*\}""")
+            val loadedByIso = HashMap<String, MutableList<VerifiedIpResult>>()
+            var loadedCount = 0
+            objRegex.findAll(raw).forEach { match ->
+                val obj = match.value
+                val host = extractJsonString(obj, "host").trim()
+                val port = extractJsonLong(obj, "port")?.toInt() ?: 0
+                val exitIp = extractJsonString(obj, "ip").trim()
+                val iso = VmProxyHealthService.normalizeCountryIso(
+                    extractJsonString(obj, "iso").ifBlank { extractJsonString(obj, "cc") }
+                )
+                if (host.isEmpty() || port !in 1..65535 || exitIp.isEmpty() || iso.length != 2) return@forEach
+                val proto = VmVpnProtocol.fromKey(extractJsonString(obj, "proto"))
+                val ep = ParsedProxyEndpoint(
+                    protocol = proto,
+                    host = host,
+                    port = port,
+                    username = extractJsonString(obj, "user"),
+                    password = extractJsonString(obj, "pass")
+                )
+                val ping = (extractJsonLong(obj, "ping")?.toInt() ?: 0).coerceAtLeast(1)
+                val mbps = (extractJsonDouble(obj, "mbps") ?: 0.0).coerceAtLeast(0.0)
+                val cp = (extractJsonLong(obj, "cp")?.toInt() ?: 1).coerceIn(1, 50)
+                val fc = (extractJsonLong(obj, "fc")?.toInt() ?: 0).coerceIn(0, 10)
+                val ts = extractJsonLong(obj, "ts") ?: 0L
+                val stab = (extractJsonLong(obj, "stab")?.toInt() ?: 70).coerceIn(5, 100)
+                val lat = extractJsonDouble(obj, "lat")
+                val lon = extractJsonDouble(obj, "lon")
+                val item = VerifiedIpResult(
+                    success = true,
+                    endpoint = ep,
+                    exitIp = exitIp,
+                    countryCode = extractJsonString(obj, "cc").ifBlank { iso },
+                    countryName = extractJsonString(obj, "cn"),
+                    city = extractJsonString(obj, "city"),
+                    timeZoneId = extractJsonString(obj, "tz"),
+                    latitude = lat,
+                    longitude = lon,
+                    isCleanAnonymity = extractJsonBoolean(obj, "clean", true),
+                    latencyMs = ping,
+                    throughputMbps = mbps,
+                    stabilityScore = stab,
+                    consecutivePasses = cp,
+                    failCount = fc,
+                    lastVerifiedMs = ts
+                )
+                healthByHostPort[hostPortKey(host, port)] = NodeHealthStats(
+                    consecutivePasses = cp,
+                    totalPasses = cp.coerceAtLeast(1),
+                    failCount = fc,
+                    emaPingMs = ping,
+                    bestMbps = mbps,
+                    lastSeenMs = ts
+                )
+                loadedByIso.getOrPut(iso) { mutableListOf() }.add(item)
+                loadedCount++
+            }
+            loadedByIso.forEach { (iso, list) ->
+                val existing = poolByCountry[iso].orEmpty()
+                poolByCountry[iso] = sortByPingAndAnonymity(existing + list)
+            }
+            if (loadedCount > 0) {
+                publishSnapshot(isScanning = _state.value.isScanning)
+            }
+            loadedCount
+        }.getOrDefault(0)
+    }
 
     private fun hostPortKey(host: String, port: Int): String = "${host.trim()}:$port"
 
@@ -2213,7 +2579,7 @@ object BackgroundProxyPingPool {
             .filter { it.success && it.exitIp.isNotBlank() && !isNodeBlacklisted(it.endpoint.host, it.endpoint.port) }
             .distinctBy { endpointKey(it.endpoint) }
             .sortedWith(anonymityFirstComparator)
-            .take(24)
+            .take(MAX_NODES_PER_COUNTRY)
     }
 
     fun isNodeBlacklisted(host: String, port: Int, nowMs: Long = System.currentTimeMillis()): Boolean {
@@ -2224,6 +2590,21 @@ object BackgroundProxyPingPool {
             return false
         }
         return true
+    }
+
+    /**
+     * Returns true when a cached verified node was checked recently enough to assign
+     * instantaneously (0ms wait) when a user switches countries.
+     */
+    fun isNodeFreshForInstantUse(
+        item: VerifiedIpResult,
+        maxAgeMs: Long = INSTANT_FRESH_MAX_AGE_MS,
+        nowMs: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (!item.success || item.exitIp.isBlank()) return false
+        if (isNodeBlacklisted(item.endpoint.host, item.endpoint.port, nowMs)) return false
+        val age = nowMs - item.lastVerifiedMs
+        return item.lastVerifiedMs > 0L && age in 0L..maxAgeMs
     }
 
     fun markNodePassed(endpoint: ParsedProxyEndpoint, latencyMs: Int, throughputMbps: Double = 0.0) {
@@ -2254,6 +2635,7 @@ object BackgroundProxyPingPool {
                 prev.copy(
                     consecutivePasses = (prev.consecutivePasses + 1).coerceAtMost(50),
                     totalPasses = prev.totalPasses + 1,
+                    failCount = (prev.failCount - 1).coerceAtLeast(0),
                     emaPingMs = nextPing,
                     bestMbps = (nextMbps * 100.0).roundToInt() / 100.0,
                     lastSeenMs = now
@@ -2283,9 +2665,16 @@ object BackgroundProxyPingPool {
                 )
             }
         }
-        if (hardDrop || (updated?.failCount ?: 1) >= 2) {
-            deadUntilByHostPort[hpKey] = now + DEAD_NODE_TTL_MS
-            evictNode(cleanHost, port)
+        val fails = updated?.failCount ?: 1
+        when {
+            hardDrop || fails >= 3 -> {
+                deadUntilByHostPort[hpKey] = now + DEAD_NODE_TTL_MS
+                evictNode(cleanHost, port)
+            }
+            fails == 2 -> {
+                // Brief soft cooldown so the router rotates off it without wiping a healthy pool
+                deadUntilByHostPort[hpKey] = now + SOFT_COOLDOWN_MS
+            }
         }
     }
 
@@ -2342,6 +2731,7 @@ object BackgroundProxyPingPool {
 
     fun recordVerifiedNodes(nodes: List<VerifiedIpResult>) {
         if (nodes.isEmpty()) return
+        var anyAdded = false
         nodes.filter { it.success && it.exitIp.isNotBlank() }.forEach { rawItem ->
             markNodePassed(rawItem.endpoint, rawItem.latencyMs, rawItem.throughputMbps)
             val item = applyHealthStats(rawItem)
@@ -2350,9 +2740,13 @@ object BackgroundProxyPingPool {
                 val existing = poolByCountry[iso].orEmpty()
                     .filterNot { endpointKey(it.endpoint) == endpointKey(item.endpoint) || it.exitIp == item.exitIp }
                 poolByCountry[iso] = sortByPingAndAnonymity(existing + item)
+                anyAdded = true
             }
         }
-        publishSnapshot(isScanning = _state.value.isScanning)
+        if (anyAdded) {
+            publishSnapshot(isScanning = _state.value.isScanning)
+            saveToStorage(force = false)
+        }
     }
 
     fun evictNode(host: String, port: Int) {
@@ -2370,6 +2764,7 @@ object BackgroundProxyPingPool {
         }
         if (changed) {
             publishSnapshot(isScanning = _state.value.isScanning)
+            saveToStorage(force = false)
         }
     }
 
@@ -2377,7 +2772,10 @@ object BackgroundProxyPingPool {
         poolByCountry.clear()
         healthByHostPort.clear()
         deadUntilByHostPort.clear()
+        urgentCountryQueue.clear()
         cachedDirectHostIp = ""
+        persistenceFile = null
+        lastSavedAtMs = 0L
         _state.value = BackgroundPoolSnapshot()
     }
 
@@ -2427,7 +2825,7 @@ object BackgroundProxyPingPool {
             excludeExitIps = excludedExitIps,
             excludeHostPorts = excludeHostPorts
         )
-        for (candidate in cachedCandidates.take(6)) {
+        for (candidate in cachedCandidates.take(8)) {
             val recheck = VmProxyHealthService.verifyProxy(
                 endpoint = candidate.endpoint,
                 blockedDirectIp = cachedDirectHostIp
@@ -2450,7 +2848,11 @@ object BackgroundProxyPingPool {
                 recordVerifiedNodes(listOf(enriched))
                 return@withContext applyHealthStats(enriched)
             } else {
-                markNodeFailed(candidate.endpoint.host, candidate.endpoint.port, hardDrop = true)
+                val isHard = recheck.error.contains("refused", ignoreCase = true) ||
+                    recheck.error.contains("blocklisted", ignoreCase = true) ||
+                    recheck.error.contains("Transparent", ignoreCase = true) ||
+                    recheck.error.contains("unreachable", ignoreCase = true)
+                markNodeFailed(candidate.endpoint.host, candidate.endpoint.port, hardDrop = isHard)
             }
         }
 
@@ -2458,10 +2860,12 @@ object BackgroundProxyPingPool {
 
         // 2. Fresh on-demand fetch if cached pool dried up
         val freshList = VmProxyHealthService.findWorkingUniqueProxies(
-            neededCount = 4,
+            neededCount = 10,
             preferredCountryCode = normIso,
             excludedExitIps = excludedExitIps,
-            strictCountryOnly = true
+            strictCountryOnly = true,
+            measureSpeed = false,
+            onNodeVerified = { recordVerifiedNodes(listOf(it)) }
         ).filter {
             val hp = hostPortKey(it.endpoint.host, it.endpoint.port)
             hp !in excludeHostPorts && !isNodeBlacklisted(it.endpoint.host, it.endpoint.port)
@@ -2469,9 +2873,18 @@ object BackgroundProxyPingPool {
 
         if (freshList.isNotEmpty()) {
             recordVerifiedNodes(freshList)
+            saveToStorage(force = false)
             return@withContext applyHealthStats(freshList.first())
         }
         null
+    }
+
+    private suspend fun waitIfPausedBriefly() {
+        var waitedMs = 0L
+        while (pausedForInteractive.get() && waitedMs < 8_000L) {
+            delay(400L)
+            waitedMs += 400L
+        }
     }
 
     fun start(
@@ -2493,46 +2906,63 @@ object BackgroundProxyPingPool {
                         .distinct()
                     val orderedCountries = (priorityIsos + allCountryIsos).distinct()
 
-                    publishSnapshot(isScanning = true, statusOverride = "Auto-scanning countries for Mbps, ping & uptime...")
+                    publishSnapshot(isScanning = true)
 
-                    // Step A: Refresh live pings & speed of already-cached nodes & prune dead ones
-                    if (cycle > 0) {
+                    // Step A: Refresh persisted/cached nodes softly so dead ones rotate without wiping pools
+                    if (poolByCountry.isNotEmpty() && cycle > 0) {
+                        repingStoredNodes(cachedDirectHostIp)
+                    } else if (poolByCountry.isNotEmpty() && cycle == 0) {
+                        // On launch, softly verify restored disk-cached nodes in background right away
                         repingStoredNodes(cachedDirectHostIp)
                     }
 
-                    // Step B: Scan countries needing warm fast nodes (2 countries at a time)
+                    // Step B: Fast warm scan (target 20 nodes on cycle 0, grow up to 50 per country over cycles)
+                    val urgent = mutableListOf<String>()
+                    while (true) {
+                        val next = urgentCountryQueue.poll() ?: break
+                        urgent += next
+                    }
                     val scanBatch = if (cycle == 0) {
-                        orderedCountries
+                        (urgent + orderedCountries).distinct()
                     } else {
-                        val lowPool = orderedCountries.filter { (poolByCountry[it]?.size ?: 0) < 6 }
-                        val rotating = orderedCountries.drop((cycle * 4) % orderedCountries.size).take(4)
-                        (priorityIsos + lowPool + rotating).distinct()
+                        val lowPool = orderedCountries.filter { (poolByCountry[it]?.size ?: 0) < 30 }
+                        val rotating = orderedCountries.drop((cycle * 5) % orderedCountries.size).take(5)
+                        (urgent + priorityIsos + lowPool + rotating).distinct()
                     }
 
-                    scanBatch.chunked(2).forEach { pair ->
+                    val targetPerCountry = if (cycle == 0) 20 else 30
+                    scanBatch.forEach { iso ->
                         if (!isActive) return@forEach
-                        coroutineScope {
-                            pair.map { iso ->
-                                async {
-                                    val found = VmProxyHealthService.findWorkingUniqueProxies(
-                                        neededCount = 8,
-                                        preferredCountryCode = iso,
-                                        strictCountryOnly = true
-                                    )
-                                    if (found.isNotEmpty()) {
-                                        recordVerifiedNodes(found)
-                                    }
-                                }
-                            }.awaitAll()
+                        // Always drain any urgent country requested mid-scan first
+                        val urgentNext = urgentCountryQueue.poll()
+                        val targetIso = if (urgentNext != null) urgentNext else iso
+                        waitIfPausedBriefly()
+                        if (!isActive) return@forEach
+                        val currentCount = poolByCountry[targetIso]?.size ?: 0
+                        if (cycle > 0 && currentCount >= MAX_NODES_PER_COUNTRY) return@forEach
+                        val fetchTarget = (targetPerCountry - currentCount).coerceIn(8, 25)
+                        val found = VmProxyHealthService.findWorkingUniqueProxies(
+                            neededCount = fetchTarget,
+                            preferredCountryCode = targetIso,
+                            strictCountryOnly = true,
+                            measureSpeed = false,
+                            onNodeVerified = { verified ->
+                                recordVerifiedNodes(listOf(verified))
+                            }
+                        )
+                        if (found.isNotEmpty()) {
+                            recordVerifiedNodes(found)
                         }
                     }
 
+                    saveToStorage(force = true)
                     publishSnapshot(isScanning = false)
                 }.onFailure {
+                    saveToStorage(force = false)
                     publishSnapshot(isScanning = false)
                 }
                 cycle++
-                delay(45_000L)
+                delay(20_000L)
             }
         }
     }
@@ -2543,6 +2973,8 @@ object BackgroundProxyPingPool {
         val snapshot = poolByCountry.entries.map { it.key to it.value }
         snapshot.forEach { (iso, list) ->
             if (list.isEmpty()) return@forEach
+            waitIfPausedBriefly()
+            if (!isActive) return@forEach
             val checked = list.mapIndexed { idx, item ->
                 async {
                     sem.withPermit {
@@ -2570,14 +3002,18 @@ object BackgroundProxyPingPool {
                             }
                             applyHealthStats(enriched)
                         } else {
-                            markNodeFailed(item.endpoint.host, item.endpoint.port, hardDrop = true)
-                            null
+                            // Soft failure on background reping so 1 transient blip never wipes a country pool
+                            val isHard = probe.error.contains("Transparent", ignoreCase = true) ||
+                                probe.error.contains("blocklisted", ignoreCase = true)
+                            markNodeFailed(item.endpoint.host, item.endpoint.port, hardDrop = isHard)
+                            if (isNodeBlacklisted(item.endpoint.host, item.endpoint.port)) null else item
                         }
                     }
                 }
             }.awaitAll().filterNotNull()
             poolByCountry[iso] = sortByPingAndAnonymity(checked)
         }
+        saveToStorage(force = false)
         publishSnapshot(isScanning = true)
     }
 }

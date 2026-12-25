@@ -214,9 +214,15 @@ fun VirtualOsShellScreen(
     onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
     onFormSubmit: (String) -> Unit = {},
     onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> },
+    onBrowserError: (String?) -> Unit = {},
     onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
     onDisconnectOpenVpn: () -> Unit = {},
-    onVpnBookPasswordChange: (String) -> Unit = {}
+    onVpnBookPasswordChange: (String) -> Unit = {},
+    requireVpnGate: Boolean = true,
+    vpnGateStatusText: String = "",
+    isVpnBusy: Boolean = false,
+    onRetryVpn: () -> Unit = {},
+    onAllowDirectIp: () -> Unit = {}
 ) {
     var showPowerDialog by remember { mutableStateOf(false) }
     val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
@@ -312,7 +318,15 @@ fun VirtualOsShellScreen(
                                     onOpenInChrome = { onOpenUrlInBrowser(runtime.openCustomApp.launchUrl) },
                                     onDisableVpn = {
                                         onUpdateVm(vm.copy(vpnEnabled = false, vpnExitIp = "", vpnStatusLabel = "Direct"))
-                                    }
+                                    },
+                                    onBrowserError = onBrowserError,
+                                    requireVpnGate = requireVpnGate,
+                                    vpnGateStatusText = vpnGateStatusText,
+                                    isVpnBusy = isVpnBusy,
+                                    onRetryVpn = onRetryVpn,
+                                    onOpenVpnModal = onOpenCustomizer,
+                                    onAllowDirectIp = onAllowDirectIp,
+                                    onBrowserError = onBrowserError
                                 )
                             } else if (runtime.openAppId == null) {
                                 VirtualHomeScreen(
@@ -369,9 +383,16 @@ fun VirtualOsShellScreen(
                                     onFormSubmit = onFormSubmit,
                                     onShufflePersona = onShufflePersona,
                                     onBrowserLoaded = onBrowserLoaded,
+                                    onBrowserError = onBrowserError,
                                     onConnectOpenVpn = onConnectOpenVpn,
                                     onDisconnectOpenVpn = onDisconnectOpenVpn,
-                                    onVpnBookPasswordChange = onVpnBookPasswordChange
+                                    onVpnBookPasswordChange = onVpnBookPasswordChange,
+                                    requireVpnGate = requireVpnGate,
+                                    vpnGateStatusText = vpnGateStatusText,
+                                    isVpnBusy = isVpnBusy,
+                                    onRetryVpn = onRetryVpn,
+                                    onOpenVpnModal = onOpenCustomizer,
+                                    onAllowDirectIp = onAllowDirectIp
                                 )
                             }
 
@@ -398,7 +419,12 @@ fun VirtualOsShellScreen(
                                     onOpenCustomizer = onOpenCustomizer,
                                     onShowMessage = onShowMessage,
                                     onExpand = onExpandFloatingApp,
-                                    onClose = onCloseFloatingApp
+                                    onClose = onCloseFloatingApp,
+                                    requireVpnGate = requireVpnGate,
+                                    vpnGateStatusText = vpnGateStatusText,
+                                    isVpnBusy = isVpnBusy,
+                                    onRetryVpn = onRetryVpn,
+                                    onAllowDirectIp = onAllowDirectIp
                                 )
                             }
 
@@ -636,7 +662,12 @@ private fun DraggableFloatingMiniWindow(
     onOpenCustomizer: () -> Unit,
     onShowMessage: (String) -> Unit,
     onExpand: () -> Unit,
-    onClose: () -> Unit
+    onClose: () -> Unit,
+    requireVpnGate: Boolean = true,
+    vpnGateStatusText: String = "",
+    isVpnBusy: Boolean = false,
+    onRetryVpn: () -> Unit = {},
+    onAllowDirectIp: () -> Unit = {}
 ) {
     var offsetX by remember { mutableFloatStateOf(24f) }
     var offsetY by remember { mutableFloatStateOf(80f) }
@@ -704,7 +735,13 @@ private fun DraggableFloatingMiniWindow(
                     onLaunchApp = onLaunchApp,
                     onRunTerminalCommand = onRunTerminalCommand,
                     onOpenCustomizer = onOpenCustomizer,
-                    onShowMessage = onShowMessage
+                    onShowMessage = onShowMessage,
+                    requireVpnGate = requireVpnGate,
+                    vpnGateStatusText = vpnGateStatusText,
+                    isVpnBusy = isVpnBusy,
+                    onRetryVpn = onRetryVpn,
+                    onOpenVpnModal = onOpenCustomizer,
+                    onAllowDirectIp = onAllowDirectIp
                 )
             }
         }
@@ -1133,7 +1170,13 @@ internal fun VirtualCustomAppContainer(
     onWebViewportMeasured: (Int, Int) -> Unit = { _, _ -> },
     onBrowserLoaded: (String, String, String?) -> Unit = { _, _, _ -> },
     onBrowserError: (String?) -> Unit = {},
-    onDisableVpn: (() -> Unit)? = null
+    onDisableVpn: (() -> Unit)? = null,
+    requireVpnGate: Boolean = false,
+    vpnGateStatusText: String = "",
+    isVpnBusy: Boolean = false,
+    onRetryVpn: () -> Unit = {},
+    onOpenVpnModal: () -> Unit = {},
+    onAllowDirectIp: () -> Unit = {}
 ) {
     val appTint = remember(app.accentHex, accent) {
         runCatching { Color(android.graphics.Color.parseColor(app.accentHex)) }.getOrElse { accent }
@@ -1212,7 +1255,13 @@ internal fun VirtualCustomAppContainer(
                 onWebViewportMeasured = onWebViewportMeasured,
                 onPageLoaded = onBrowserLoaded,
                 onPageError = onBrowserError,
-                onDisableVpn = onDisableVpn
+                onDisableVpn = onDisableVpn,
+                requireVpnGate = requireVpnGate,
+                vpnGateStatusText = vpnGateStatusText,
+                isVpnBusy = isVpnBusy,
+                onRetryVpn = onRetryVpn,
+                onOpenVpnModal = onOpenVpnModal,
+                onAllowDirectIp = onAllowDirectIp
             )
         }
     }
@@ -1294,7 +1343,13 @@ internal fun VirtualAppHost(
     onBrowserError: (String?) -> Unit = {},
     onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
     onDisconnectOpenVpn: () -> Unit = {},
-    onVpnBookPasswordChange: (String) -> Unit = {}
+    onVpnBookPasswordChange: (String) -> Unit = {},
+    requireVpnGate: Boolean = false,
+    vpnGateStatusText: String = "",
+    isVpnBusy: Boolean = false,
+    onRetryVpn: () -> Unit = {},
+    onOpenVpnModal: () -> Unit = {},
+    onAllowDirectIp: () -> Unit = {}
 ) {
     when (appId) {
         VirtualAppId.FILES -> VirtualFilesApp(
@@ -1374,7 +1429,13 @@ internal fun VirtualAppHost(
                 onPageError = onBrowserError,
                 onDisableVpn = {
                     onUpdateVm(vm.copy(vpnEnabled = false, vpnExitIp = "", vpnStatusLabel = "Direct"))
-                }
+                },
+                requireVpnGate = requireVpnGate,
+                vpnGateStatusText = vpnGateStatusText,
+                isVpnBusy = isVpnBusy,
+                onRetryVpn = onRetryVpn,
+                onOpenVpnModal = onOpenVpnModal,
+                onAllowDirectIp = onAllowDirectIp
             )
         }
         VirtualAppId.TERMINAL -> VirtualTerminalApp(

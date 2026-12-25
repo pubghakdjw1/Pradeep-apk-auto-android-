@@ -242,7 +242,8 @@ class VirtualEnvironmentRepository(
     }
 
     suspend fun cloneVm(source: VirtualDeviceEntity): Long {
-        val freshPersona = VirtualIdentityCatalog.generateUniquePersona()
+        val sourceCountry = IdentityCountry.fromNameOrCode(source.personaCountry)
+        val freshPersona = VirtualIdentityCatalog.generateUniquePersona(country = sourceCountry)
         val cloned = source.copy(
             id = 0,
             name = "${source.name} Clone",
@@ -260,6 +261,15 @@ class VirtualEnvironmentRepository(
             personaGender = freshPersona.gender,
             personaPassword = freshPersona.defaultPassword,
             gsfId = VirtualIdentityCatalog.generateGsfIdHex(),
+            vpnEnabled = false,
+            vpnHost = "",
+            vpnPort = 0,
+            vpnUsername = "",
+            vpnPassword = "",
+            vpnExitIp = "",
+            vpnExitCountry = "",
+            vpnLatencyMs = 0,
+            vpnStatusLabel = "Auto-assigning ${sourceCountry.code} VPN...",
             createdAt = System.currentTimeMillis(),
             lastBootedAt = 0L
         )

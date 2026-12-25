@@ -1661,4 +1661,170 @@ class ExampleUnitTest {
         val ranked = OpenSourceVpnProviders.rankVpnGateServers(listOf(slowWeak, fastStrong), "GB")
         assertEquals("strong-uk", ranked.first().hostName)
     }
+
+    @Test
+    fun `active VM OkHttp pool is never evicted by heavy background probe scanning`() {
+        VmProxyNetworkPool.evictAllConnectionPools()
+        val liveEp = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.250", 1080)
+        VmProxyNetworkPool.clientForEndpoint(liveEp, timeoutSec = 10L, syncCookies = true)
+        assertEquals(1, VmProxyNetworkPool.cachedActiveClientCountForTests())
+        assertTrue(VmProxyNetworkPool.containsActiveClientForTests("198.51.100.250", 1080))
+
+        // Simulate 30 probe endpoints churn (larger than probe LRU max of 16)
+        for (i in 1..30) {
+            val probeEp = ParsedProxyEndpoint(VmVpnProtocol.HTTP, "203.0.113.$i", 3128)
+            VmProxyNetworkPool.clientForEndpoint(probeEp, timeoutSec = 4L, syncCookies = false)
+        }
+
+        // Probe cache stays bounded at <= 16 while the active VM client remains untouched!
+        assertTrue(VmProxyNetworkPool.cachedProbeClientCountForTests() <= 16)
+        assertEquals(1, VmProxyNetworkPool.cachedActiveClientCountForTests())
+        assertTrue(VmProxyNetworkPool.containsActiveClientForTests("198.51.100.250", 1080))
+        VmProxyNetworkPool.evictAllConnectionPools()
+    }
+
+    @Test
+    fun `background proxy scanner pause flag toggles cleanly for interactive connect priority`() {
+        BackgroundProxyPingPool.setPausedForInteractiveConnect(false)
+        assertFalse(BackgroundProxyPingPool.isPausedForInteractiveConnect())
+        BackgroundProxyPingPool.setPausedForInteractiveConnect(true)
+        assertTrue(BackgroundProxyPingPool.isPausedForInteractiveConnect())
+        BackgroundProxyPingPool.setPausedForInteractiveConnect(false)
+        assertFalse(BackgroundProxyPingPool.isPausedForInteractiveConnect())
+    }
+
+    @Test
+    fun `vpn gate default state keeps real-IP kill-switch enabled and blocks direct leak`() {
+        val session = MultiSessionState()
+        assertFalse(session.allowDirectHostIp)
+        assertNull(session.pendingGateUrl)
+
+        val (mainHeaders, mainHtml) = VmProxyNetworkPool.buildVpnGateBlockedPayload(
+            lockedIso = "US",
+            statusDetail = "Securing US tunnel",
+            isMainFrame = true
+        )
+        assertEquals("waiting:US", mainHeaders[VmProxyNetworkPool.VPN_GATE_HEADER])
+        assertTrue(mainHtml.contains("US"))
+        assertTrue(mainHtml.contains("REAL-IP KILL-SWITCH ON"))
+
+        val (subHeaders, subHtml) = VmProxyNetworkPool.buildVpnGateBlockedPayload(
+            lockedIso = "US",
+            statusDetail = "waiting",
+            isMainFrame = false
+        )
+        assertEquals("waiting", subHeaders[VmProxyNetworkPool.VPN_GATE_HEADER])
+        assertTrue(subHtml.isEmpty())
+    }
+
+    @Test
+    fun `background proxy pool persists and restores verified nodes from disk`() {
+        BackgroundProxyPingPool.clearForTests()
+        val tmpFile = java.io.File.createTempFile("ds_warm_pool_test", ".json")
+        try {
+            BackgroundProxyPingPool.attachStorage(tmpFile)
+            val now = System.currentTimeMillis()
+            val usNode = VerifiedIpResult(
+                success = true,
+                endpoint = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.100.40", 1080, "u1", "p1"),
+                exitIp = "198.51.100.40",
+                countryCode = "US",
+                countryName = "United States",
+                city = "Dallas",
+                timeZoneId = "America/Chicago",
+                latitude = 32.7767,
+                longitude = -96.7970,
+                isCleanAnonymity = true,
+                latencyMs = 115,
+                throughputMbps = 8.4,
+                lastVerifiedMs = now
+            )
+            val gbNode = VerifiedIpResult(
+                success = true,
+                endpoint = ParsedProxyEndpoint(VmVpnProtocol.HTTPS, "203.0.113.55", 8443),
+                exitIp = "203.0.113.55",
+                countryCode = "GB",
+                countryName = "United Kingdom",
+                city = "London",
+                timeZoneId = "Europe/London",
+                isCleanAnonymity = true,
+                latencyMs = 142,
+                lastVerifiedMs = now
+            )
+            BackgroundProxyPingPool.recordVerifiedNodes(listOf(usNode, gbNode))
+            BackgroundProxyPingPool.saveToStorage(force = true)
+
+            // Wipe RAM and reload strictly from disk
+            BackgroundProxyPingPool.clearForTests()
+            assertEquals(0, BackgroundProxyPingPool.state.value.totalLiveNodes)
+
+            BackgroundProxyPingPool.attachStorage(tmpFile)
+            assertEquals(2, BackgroundProxyPingPool.state.value.totalLiveNodes)
+            val restoredUs = BackgroundProxyPingPool.getTopNodesForCountry("US").firstOrNull()
+            assertTrue(restoredUs != null)
+            assertEquals("198.51.100.40", restoredUs?.exitIp)
+            assertEquals("Dallas", restoredUs?.city)
+            assertEquals("u1", restoredUs?.endpoint?.username)
+            assertEquals(115, restoredUs?.latencyMs)
+        } finally {
+            BackgroundProxyPingPool.clearForTests()
+            tmpFile.delete()
+        }
+    }
+
+    @Test
+    fun `background proxy pool holds up to 50 nodes per country and preserves nodes on first transient timeout`() {
+        BackgroundProxyPingPool.clearForTests()
+        val now = System.currentTimeMillis()
+        val nodes = (1..60).map { i ->
+            VerifiedIpResult(
+                success = true,
+                endpoint = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.101.$i", 1080),
+                exitIp = "198.51.101.$i",
+                countryCode = "DE",
+                latencyMs = 50 + i * 5,
+                lastVerifiedMs = now
+            )
+        }
+        BackgroundProxyPingPool.recordVerifiedNodes(nodes)
+        val stored = BackgroundProxyPingPool.getTopNodesForCountry("DE")
+        assertEquals(BackgroundProxyPingPool.MAX_NODES_PER_COUNTRY, stored.size)
+        assertEquals(50, stored.size)
+
+        // First soft failure must NOT blacklist or evict a healthy node
+        val targetHost = "198.51.101.1"
+        BackgroundProxyPingPool.markNodeFailed(targetHost, 1080, hardDrop = false)
+        assertFalse(BackgroundProxyPingPool.isNodeBlacklisted(targetHost, 1080))
+        assertTrue(BackgroundProxyPingPool.getTopNodesForCountry("DE").any { it.endpoint.host == targetHost })
+
+        // 2nd soft failure triggers temporary cooldown; 3rd hard-drops & evicts
+        BackgroundProxyPingPool.markNodeFailed(targetHost, 1080, hardDrop = false)
+        assertTrue(BackgroundProxyPingPool.isNodeBlacklisted(targetHost, 1080))
+        BackgroundProxyPingPool.markNodeFailed(targetHost, 1080, hardDrop = false)
+        assertTrue(BackgroundProxyPingPool.isNodeBlacklisted(targetHost, 1080))
+        assertFalse(BackgroundProxyPingPool.getTopNodesForCountry("DE").any { it.endpoint.host == targetHost })
+        BackgroundProxyPingPool.clearForTests()
+    }
+
+    @Test
+    fun `isHardProxyFailure and instant freshness distinguish transient timeouts from dead sockets`() {
+        assertFalse(VmProxyNetworkPool.isHardProxyFailure(java.net.SocketTimeoutException("Read timed out")))
+        assertTrue(VmProxyNetworkPool.isHardProxyFailure(java.net.ConnectException("failed to connect to /176.35.25.216 (port 1080)")))
+        assertTrue(VmProxyNetworkPool.isHardProxyFailure(javax.net.ssl.SSLHandshakeException("Certificate blocklisted by public key")))
+
+        val now = System.currentTimeMillis()
+        val freshNode = VerifiedIpResult(
+            success = true,
+            endpoint = ParsedProxyEndpoint(VmVpnProtocol.SOCKS5, "198.51.102.5", 1080),
+            exitIp = "198.51.102.5",
+            countryCode = "US",
+            latencyMs = 90,
+            lastVerifiedMs = now - 30_000L
+        )
+        val staleNode = freshNode.copy(lastVerifiedMs = now - 10 * 60_000L)
+        assertTrue(BackgroundProxyPingPool.isNodeFreshForInstantUse(freshNode, nowMs = now))
+        assertFalse(BackgroundProxyPingPool.isNodeFreshForInstantUse(staleNode, nowMs = now))
+    }
 }
+
+

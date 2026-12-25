@@ -191,9 +191,15 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                     onTriggerGrabOtp = { viewModel.triggerGrabOtpAll(vm.id) },
                                     onToggleDesktopMode = { viewModel.toggleBrowserDesktopMode(vm.id) },
                                     onBrowserLoaded = { url, tabId, title -> viewModel.reportSingleVmBrowserLoaded(url, tabId, title) },
+                                    onBrowserError = { err -> viewModel.reportSingleVmBrowserError(vm.id, err) },
                                     onConnectOpenVpn = viewModel::connectOpenSourceVpn,
                                     onDisconnectOpenVpn = viewModel::disconnectOpenSourceVpn,
-                                    onVpnBookPasswordChange = viewModel::setVpnBookPassword
+                                    onVpnBookPasswordChange = viewModel::setVpnBookPassword,
+                                    requireVpnGate = !uiState.multiSession.allowDirectHostIp,
+                                    vpnGateStatusText = uiState.multiSession.vpnOperationStatus,
+                                    isVpnBusy = uiState.multiSession.isVpnOperationBusy,
+                                    onRetryVpn = { viewModel.retryConnectSingleVmVpn(vm.id) },
+                                    onAllowDirectIp = { viewModel.setAllowDirectHostIp(true) }
                                 )
                             }
                         }
@@ -274,7 +280,9 @@ fun DroidSpaceRoot(viewModel: DroidSpaceViewModel = viewModel()) {
                                 onOpenUrlInBrowser = viewModel::multiOpenUrlInBrowser,
                                 onRunTerminalCommand = viewModel::multiRunTerminalCommand,
                                 onOpenCustomizer = viewModel::openCustomizer,
-                                onShowMessage = viewModel::showSnackbar
+                                onShowMessage = viewModel::showSnackbar,
+                                onRetrySessionVpn = viewModel::retryConnectSessionVpn,
+                                onAllowDirectHostIp = viewModel::setAllowDirectHostIp
                             )
                         }
                     }

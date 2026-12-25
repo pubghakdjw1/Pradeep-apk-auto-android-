@@ -25,6 +25,7 @@ import java.util.Collections
 import java.util.WeakHashMap
 import com.example.data.db.VirtualDeviceEntity
 import com.example.model.FormFieldCategory
+import com.example.model.IdentityCountry
 import com.example.model.MultiSyncCommand
 import com.example.model.ResolutionPreset
 import com.example.model.VirtualAndroidVersion
@@ -55,6 +56,9 @@ class WebViewSlotCallbacks {
     var customHeaders: Map<String, String> = emptyMap()
     var isSyncSource: Boolean = false
     var syncAllEnabled: Boolean = false
+    var requireVpnGate: Boolean = false
+    var vpnGateStatusText: String = ""
+    var isShowingVpnGatePage: Boolean = false
     var suppressScrollUntilMs: Long = 0L
     var lastSpoofedUrl: String? = null
     var lastAudioGuardUrl: String? = null
@@ -105,7 +109,9 @@ class MultiWebViewPool {
         onChoiceEvent: (String, String, String, Int, Boolean, Boolean) -> Unit = { _, _, _, _, _, _ -> },
         onFormSubmit: (String) -> Unit = {},
         onRenderProcessCrashed: () -> Unit = {},
-        onTunnelError: (String?) -> Unit = {}
+        onTunnelError: (String?) -> Unit = {},
+        requireVpnGate: Boolean = false,
+        vpnGateStatusText: String = ""
     ): WebView {
         runCatching { VmProxyNetworkPool.syncHostChromeVersion(WebSettings.getDefaultUserAgent(context)) }
         val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
@@ -142,6 +148,8 @@ class MultiWebViewPool {
                 this.customHeaders = headers
                 this.isSyncSource = isSyncSource
                 this.syncAllEnabled = syncAllEnabled
+                this.requireVpnGate = requireVpnGate
+                this.vpnGateStatusText = vpnGateStatusText
                 this.onEmitSync = onEmitSync
                 this.onPageLoaded = onPageLoaded
                 this.onPageError = onPageError
@@ -178,12 +186,21 @@ class MultiWebViewPool {
                 if (spoofScript.isNotEmpty()) {
                     runCatching { wv.evaluateJavascript(spoofScript, null) }
                 }
-                if (hardChanged) {
+                if (hardChanged || (existing.callbacks.isShowingVpnGatePage && vm.hasActiveVpnRoute)) {
                     runCatching { wv.clearCache(true) }
-                    val urlToReload = wv.url ?: initialUrl
+                    val urlToReload = existing.callbacks.lastRequestedUrl?.takeIf { it.startsWith("http") }
+                        ?: wv.url?.takeIf { it.startsWith("http") }
+                        ?: initialUrl
                     if (urlToReload.startsWith("http")) {
+                        existing.callbacks.isShowingVpnGatePage = false
                         wv.loadUrl(urlToReload, headers)
                     }
+                }
+            } else if (existing.callbacks.isShowingVpnGatePage && (vm.hasActiveVpnRoute || !requireVpnGate)) {
+                val urlToReload = existing.callbacks.lastRequestedUrl?.takeIf { it.startsWith("http") } ?: initialUrl
+                if (urlToReload.startsWith("http")) {
+                    existing.callbacks.isShowingVpnGatePage = false
+                    wv.loadUrl(urlToReload, headers)
                 }
             }
             return wv
@@ -207,6 +224,8 @@ class MultiWebViewPool {
             this.lastRequestedUrl = initialUrl
             this.isSyncSource = isSyncSource
             this.syncAllEnabled = syncAllEnabled
+            this.requireVpnGate = requireVpnGate
+            this.vpnGateStatusText = vpnGateStatusText
             this.onEmitSync = onEmitSync
             this.onPageLoaded = onPageLoaded
             this.onPageError = onPageError
@@ -240,11 +259,13 @@ class MultiWebViewPool {
     fun syncAllTabsForVm(
         vm: VirtualDeviceEntity,
         engine: VirtualBrowserEngine,
-        desktopMode: Boolean = false
+        desktopMode: Boolean = false,
+        requireVpnGate: Boolean = false,
+        vpnGateStatusText: String = ""
     ) {
         val matchingTabs = slots.keys.filter { it.vmId == vm.id }.map { it.tabId }
         matchingTabs.forEach { tId ->
-            syncVmIdentityIfChanged(vm, tId, engine, desktopMode)
+            syncVmIdentityIfChanged(vm, tId, engine, desktopMode, requireVpnGate, vpnGateStatusText)
         }
     }
 
@@ -252,11 +273,18 @@ class MultiWebViewPool {
         vm: VirtualDeviceEntity,
         tabId: String,
         engine: VirtualBrowserEngine,
-        desktopMode: Boolean = false
+        desktopMode: Boolean = false,
+        requireVpnGate: Boolean = false,
+        vpnGateStatusText: String = ""
     ) {
         val slot = slots[SlotKey(vm.id, tabId)] ?: return
+        val gateReleased = slot.callbacks.isShowingVpnGatePage &&
+            (vm.hasActiveVpnRoute || SystemVpnStateHolder.state.value.isConnected || !requireVpnGate)
+        slot.callbacks.requireVpnGate = requireVpnGate
+        slot.callbacks.vpnGateStatusText = vpnGateStatusText
+
         val signature = vmFingerprintSignature(vm, engine, desktopMode)
-        if (slot.lastVmSignature == signature) return
+        if (slot.lastVmSignature == signature && !gateReleased) return
 
         val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
         val resolution = ResolutionPreset.fromKey(vm.resolutionKey)
@@ -285,6 +313,8 @@ class MultiWebViewPool {
             this.customUserAgent = customUa
             this.spoofScript = spoofScript
             this.customHeaders = headers
+            this.requireVpnGate = requireVpnGate
+            this.vpnGateStatusText = vpnGateStatusText
         }
         val wv = slot.webView
         if (destroyedViews.contains(wv)) return
@@ -294,12 +324,15 @@ class MultiWebViewPool {
         if (spoofScript.isNotEmpty()) {
             runCatching { wv.evaluateJavascript(spoofScript, null) }
         }
-        // Only wipe cache & reload if device identity, engine, mode, VPN toggle, or effective country/TZ changed.
-        // Same-country proxy failover updates callbacks silently so active sessions never reset or reload!
-        if (hardChanged) {
-            runCatching { wv.clearCache(true) }
-            val currentUrl = wv.url?.takeIf { it.startsWith("http") }
-                ?: slot.callbacks.lastRequestedUrl?.takeIf { it.startsWith("http") }
+        // Only wipe cache & reload if device identity, engine, mode, VPN toggle, effective country/TZ changed,
+        // or if the VPN gate just lifted and we need to load the waiting page on the newly connected VPN IP.
+        if (hardChanged || gateReleased) {
+            if (hardChanged) {
+                runCatching { wv.clearCache(true) }
+            }
+            slot.callbacks.isShowingVpnGatePage = false
+            val currentUrl = slot.callbacks.lastRequestedUrl?.takeIf { it.startsWith("http") }
+                ?: wv.url?.takeIf { it.startsWith("http") }
             if (!currentUrl.isNullOrBlank()) {
                 wv.loadUrl(currentUrl, headers)
             }
@@ -488,6 +521,11 @@ fun createConfiguredWebView(
                                     customUserAgent = ua,
                                     customClientHints = hints
                                 )
+                            } else if (cb.requireVpnGate && !SystemVpnStateHolder.state.value.isConnected) {
+                                JSONObject()
+                                    .put("status", 503)
+                                    .put("error", "Real-IP Kill-Switch active — waiting for VPN")
+                                    .toString()
                             } else {
                                 JSONObject()
                                     .put("status", 0)
@@ -590,8 +628,27 @@ fun createConfiguredWebView(
                 request: WebResourceRequest?
             ): WebResourceResponse? {
                 val rawVm = cb.vm ?: return null
-                if (request == null || !rawVm.hasActiveVpnRoute) {
+                if (request == null) return null
+                val scheme = request.url?.scheme.orEmpty()
+                val isHttp = scheme.equals("http", ignoreCase = true) || scheme.equals("https", ignoreCase = true)
+                if (!rawVm.hasActiveVpnRoute) {
+                    val sysConnected = SystemVpnStateHolder.state.value.isConnected
+                    if (isHttp && cb.requireVpnGate && !sysConnected) {
+                        if (request.isForMainFrame) {
+                            cb.isShowingVpnGatePage = true
+                            cb.lastRequestedUrl = request.url?.toString()
+                        }
+                        val desiredIso = IdentityCountry.fromNameOrCode(rawVm.personaCountry).isoAlpha2
+                        return VmProxyNetworkPool.buildVpnGateBlockedResponse(
+                            lockedIso = desiredIso,
+                            statusDetail = cb.vpnGateStatusText,
+                            isMainFrame = request.isForMainFrame
+                        )
+                    }
                     return null
+                }
+                if (request.isForMainFrame) {
+                    cb.isShowingVpnGatePage = false
                 }
                 val currentVm = LiveVmProxyEndpointRegistry.resolveEffectiveVm(rawVm)
                 return runCatching {
@@ -697,6 +754,14 @@ fun createConfiguredWebView(
             ) {
                 val code = errorResponse?.statusCode ?: 0
                 if (request?.isForMainFrame == true) {
+                    val gateHeader = errorResponse?.responseHeaders?.entries
+                        ?.firstOrNull { it.key.equals(VmProxyNetworkPool.VPN_GATE_HEADER, ignoreCase = true) }
+                        ?.value
+                    if (!gateHeader.isNullOrBlank()) {
+                        // Intentional Real-IP Kill-Switch waiting state, not a crash or tunnel error
+                        cb.onTunnelError(null)
+                        return
+                    }
                     val tunnelHeader = errorResponse?.responseHeaders?.entries
                         ?.firstOrNull { it.key.equals(VmProxyNetworkPool.TUNNEL_ERROR_HEADER, ignoreCase = true) }
                         ?.value

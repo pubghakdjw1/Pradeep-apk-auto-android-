@@ -4,6 +4,11 @@ import android.annotation.SuppressLint
 import android.webkit.CookieManager
 import android.webkit.WebStorage
 import android.webkit.WebView
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -21,8 +26,11 @@ import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.layout.widthIn
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.material.icons.Icons
@@ -38,12 +46,14 @@ import androidx.compose.material.icons.filled.Key
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.KeyboardArrowUp
 import androidx.compose.material.icons.filled.Lock
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material.icons.filled.Person
 import androidx.compose.material.icons.filled.Pin
 import androidx.compose.material.icons.filled.Public
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Save
 import androidx.compose.material.icons.filled.Search
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Shuffle
 import androidx.compose.material.icons.filled.Smartphone
 import androidx.compose.material.icons.filled.Sync
@@ -51,6 +61,9 @@ import androidx.compose.material.icons.filled.VerifiedUser
 import androidx.compose.material.icons.filled.VpnLock
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
+import androidx.compose.material3.Button
+import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
@@ -74,11 +87,14 @@ import androidx.compose.runtime.rememberUpdatedState
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.ImeAction
+import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
@@ -153,7 +169,13 @@ fun VirtualBrowserApp(
     onWebViewportMeasured: (widthPx: Int, heightPx: Int) -> Unit = { _, _ -> },
     onPageLoaded: (url: String, tabId: String, title: String?) -> Unit = { _, _, _ -> },
     onPageError: (String?) -> Unit = {},
-    onDisableVpn: (() -> Unit)? = null
+    onDisableVpn: (() -> Unit)? = null,
+    requireVpnGate: Boolean = false,
+    vpnGateStatusText: String = "",
+    isVpnBusy: Boolean = false,
+    onRetryVpn: () -> Unit = {},
+    onOpenVpnModal: () -> Unit = {},
+    onAllowDirectIp: () -> Unit = {}
 ) {
     // Use shared pool in multi-VM or local pool in single-VM so tab switches never reload pages
     val localPool = remember(vm.id) { MultiWebViewPool() }
@@ -189,6 +211,8 @@ fun VirtualBrowserApp(
 
     var showCountryDialog by remember { mutableStateOf(false) }
     var showCredentialsDialog by remember { mutableStateOf(false) }
+    var showTabsStrip by remember { mutableStateOf(false) }
+    var showBrowserTools by remember { mutableStateOf(false) }
 
     val liveExitGeoVersion by LiveExitGeoRegistry.version.collectAsStateWithLifecycle()
     val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
@@ -242,12 +266,20 @@ fun VirtualBrowserApp(
         liveExitGeoVersion,
         systemVpnState.phase,
         systemVpnState.exitIp,
-        systemVpnState.timeZoneId
+        systemVpnState.timeZoneId,
+        requireVpnGate,
+        vpnGateStatusText
     ) {
         if (!vm.hasActiveVpnRoute && vpnTunnelError != null) {
             vpnTunnelError = null
         }
-        activePool.syncAllTabsForVm(vm, engine, desktopMode)
+        activePool.syncAllTabsForVm(
+            vm = vm,
+            engine = engine,
+            desktopMode = desktopMode,
+            requireVpnGate = requireVpnGate,
+            vpnGateStatusText = vpnGateStatusText
+        )
     }
 
     // Isolate cookies/storage when switching VMs in single-VM mode
@@ -449,118 +481,23 @@ fun VirtualBrowserApp(
             .background(bg)
     ) {
         Surface(color = barBg, tonalElevation = 2.dp) {
-            Column(modifier = Modifier.fillMaxWidth().padding(8.dp), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                // Active Spoofed Identity + Credentials Vault Header
-                Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    Row(
-                        verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
-                        modifier = Modifier.weight(1f)
-                    ) {
-                        Icon(
-                            Icons.Default.VerifiedUser,
-                            contentDescription = null,
-                            tint = engine.barColor,
-                            modifier = Modifier.size(14.dp)
-                        )
-                        Text(
-                            text = "${engine.title} · ${vm.manufacturer} ${vm.deviceModelCode} · ${androidVer.label}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = engine.barColor,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
-                    }
-                    Surface(
-                        onClick = { showCredentialsDialog = true },
-                        shape = RoundedCornerShape(6.dp),
-                        color = accent.copy(alpha = 0.14f),
-                        modifier = Modifier.testTag("browser_vault_btn")
-                    ) {
-                        Row(
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp),
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(3.dp)
-                        ) {
-                            Icon(Icons.Default.Key, contentDescription = "View Saved Identity & Password", tint = accent, modifier = Modifier.size(11.dp))
-                            Text("Vault", style = MaterialTheme.typography.labelSmall, color = accent, fontWeight = FontWeight.Bold)
-                        }
-                    }
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .padding(horizontal = 4.dp, vertical = 2.dp)
+            ) {
+                val isAnyVpnLive = vm.hasActiveVpnRoute || systemVpnState.isConnected
+                val vpnDotColor = when {
+                    isAnyVpnLive -> Color(0xFF34D399)
+                    requireVpnGate -> Color(0xFF38BDF8)
+                    else -> Color(0xFFFB7185)
                 }
 
-                // Multi-Tab Strip (+ New Tab, Switch Tabs, Close Tabs)
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(5.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    safeTabs.forEachIndexed { idx, tab ->
-                        val isActive = tab.tabId == currentTab.tabId
-                        Surface(
-                            shape = RoundedCornerShape(9.dp),
-                            color = if (isActive) engine.barColor.copy(alpha = 0.22f) else textColor.copy(alpha = 0.08f),
-                            border = BorderStroke(1.dp, if (isActive) engine.barColor else Color.Transparent),
-                            modifier = Modifier
-                                .clickable { onSwitchTab(tab.tabId) }
-                                .testTag("browser_tab_${idx + 1}")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(4.dp)
-                            ) {
-                                Text(
-                                    text = "${idx + 1}. ${tab.title}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
-                                    color = if (isActive) engine.barColor else textColor.copy(alpha = 0.8f),
-                                    maxLines = 1
-                                )
-                                if (safeTabs.size > 1) {
-                                    Icon(
-                                        imageVector = Icons.Default.Close,
-                                        contentDescription = "Close tab",
-                                        tint = textColor.copy(alpha = 0.65f),
-                                        modifier = Modifier
-                                            .size(13.dp)
-                                            .clickable { onCloseTab(tab.tabId) }
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    if (safeTabs.size < 6) {
-                        Surface(
-                            onClick = { onOpenTab("https://10minutemail.com") },
-                            shape = RoundedCornerShape(9.dp),
-                            color = accent.copy(alpha = 0.16f),
-                            border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
-                            modifier = Modifier.testTag("browser_new_tab_btn")
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.spacedBy(3.dp)
-                            ) {
-                                Icon(Icons.Default.Add, contentDescription = "Open New Tab", tint = accent, modifier = Modifier.size(13.dp))
-                                Text("Tab", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = accent)
-                            }
-                        }
-                    }
-                }
-
-                // URL Navigation Bar
+                // Single Sleek Android Chrome Omnibox Row (~48dp tall)
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                    horizontalArrangement = Arrangement.spacedBy(2.dp)
                 ) {
                     IconButton(
                         onClick = {
@@ -569,50 +506,103 @@ fun VirtualBrowserApp(
                             if (isMultiInstance && syncAllEnabled) {
                                 onEmitSync(MultiSyncCommand.BrowserBack(vm.id, tabId = currentTab.tabId))
                             }
-                        },
-                        modifier = Modifier.size(34.dp)
+                        }
                     ) {
-                        Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = "Browser Back", tint = textColor)
+                        Icon(
+                            Icons.AutoMirrored.Filled.ArrowBack,
+                            contentDescription = "Browser Back",
+                            tint = textColor,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
 
-                    OutlinedTextField(
-                        value = addressInput,
-                        onValueChange = { addressInput = it },
-                        singleLine = true,
-                        leadingIcon = {
-                            Icon(
-                                imageVector = if (currentUrl.startsWith("https://")) Icons.Default.Lock else Icons.Default.Search,
-                                contentDescription = null,
-                                tint = engine.barColor,
-                                modifier = Modifier.size(16.dp)
-                            )
-                        },
-                        textStyle = MaterialTheme.typography.labelMedium.copy(color = textColor),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(onGo = { navigateTo(addressInput) }),
-                        shape = RoundedCornerShape(14.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = engine.barColor,
-                            unfocusedBorderColor = engine.barColor.copy(alpha = 0.35f)
+                    // Rounded Chrome Pill Address Bar
+                    Surface(
+                        shape = RoundedCornerShape(50),
+                        color = if (isDark) Color(0xFF1A253A) else Color(0xFFE8EEF5),
+                        border = BorderStroke(
+                            1.dp,
+                            if (isAnyVpnLive) Color(0xFF34D399).copy(alpha = 0.45f)
+                            else engine.barColor.copy(alpha = 0.35f)
                         ),
                         modifier = Modifier
                             .weight(1f)
-                            .testTag("virtual_browser_address")
-                    )
-
-                    IconButton(
-                        onClick = {
-                            val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
-                            wipeBrowserSession(wv, vm.id, wipeGlobalCookies = !isMultiInstance)
-                            onShowMessage("VM #${vm.id} storage & cache wiped")
-                            wv?.loadUrl(currentUrl, customHeaders)
-                            if (isMultiInstance && syncAllEnabled) {
-                                onEmitSync(MultiSyncCommand.BrowserWipe(vm.id, tabId = currentTab.tabId))
-                            }
-                        },
-                        modifier = Modifier.size(34.dp).testTag("virtual_browser_wipe")
+                            .height(38.dp)
                     ) {
-                        Icon(Icons.Default.CleaningServices, contentDescription = "New Private Identity", tint = accent)
+                        Row(
+                            modifier = Modifier
+                                .fillMaxSize()
+                                .padding(horizontal = 10.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Box(
+                                modifier = Modifier
+                                    .size(8.dp)
+                                    .clip(CircleShape)
+                                    .background(vpnDotColor)
+                                    .clickable { onOpenVpnModal() }
+                            )
+                            Icon(
+                                imageVector = if (currentUrl.startsWith("https://")) Icons.Default.Lock else Icons.Default.Search,
+                                contentDescription = null,
+                                tint = if (isAnyVpnLive) Color(0xFF34D399) else engine.barColor,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Box(modifier = Modifier.weight(1f), contentAlignment = Alignment.CenterStart) {
+                                if (addressInput.isBlank()) {
+                                    Text(
+                                        text = "Search or enter URL...",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = textColor.copy(alpha = 0.5f),
+                                        maxLines = 1
+                                    )
+                                }
+                                BasicTextField(
+                                    value = addressInput,
+                                    onValueChange = { addressInput = it },
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.bodySmall.copy(color = textColor),
+                                    cursorBrush = SolidColor(engine.barColor),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                    keyboardActions = KeyboardActions(onGo = { navigateTo(addressInput) }),
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .testTag("virtual_browser_address")
+                                )
+                            }
+                        }
+                    }
+
+                    // Tab Count Square Badge (Chrome-style, toggles tab strip)
+                    IconButton(
+                        onClick = { showTabsStrip = !showTabsStrip },
+                        modifier = Modifier.testTag("browser_tabs_toggle_btn")
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .size(22.dp)
+                                .clip(RoundedCornerShape(6.dp))
+                                .background(if (showTabsStrip) engine.barColor.copy(alpha = 0.22f) else Color.Transparent)
+                                .padding(1.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Surface(
+                                shape = RoundedCornerShape(5.dp),
+                                color = Color.Transparent,
+                                border = BorderStroke(1.6.dp, if (showTabsStrip) engine.barColor else textColor.copy(alpha = 0.85f)),
+                                modifier = Modifier.fillMaxSize()
+                            ) {
+                                Box(contentAlignment = Alignment.Center) {
+                                    Text(
+                                        text = "${safeTabs.size}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        color = if (showTabsStrip) engine.barColor else textColor
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     IconButton(
@@ -629,21 +619,192 @@ fun VirtualBrowserApp(
                             if (isMultiInstance && syncAllEnabled) {
                                 onEmitSync(MultiSyncCommand.BrowserReload(vm.id, tabId = currentTab.tabId))
                             }
-                        },
-                        modifier = Modifier.size(34.dp)
+                        }
                     ) {
-                        Icon(Icons.Default.Refresh, contentDescription = "Reload", tint = textColor)
+                        Icon(
+                            Icons.Default.Refresh,
+                            contentDescription = "Reload",
+                            tint = textColor,
+                            modifier = Modifier.size(20.dp)
+                        )
+                    }
+
+                    IconButton(
+                        onClick = { showBrowserTools = !showBrowserTools },
+                        modifier = Modifier.testTag("browser_tools_toggle_btn")
+                    ) {
+                        Icon(
+                            Icons.Default.MoreVert,
+                            contentDescription = "Browser Tools",
+                            tint = if (showBrowserTools) engine.barColor else textColor,
+                            modifier = Modifier.size(20.dp)
+                        )
                     }
                 }
 
-                // Copy / Paste / Smart Fill / Country / Sync Mode Strip
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState()),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp),
-                    verticalAlignment = Alignment.CenterVertically
+                // Collapsible Multi-Tab Strip (opens when tapping [N] badge)
+                AnimatedVisibility(
+                    visible = showTabsStrip,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
                 ) {
+                    Row(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .horizontalScroll(rememberScrollState())
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        safeTabs.forEachIndexed { idx, tab ->
+                            val isActive = tab.tabId == currentTab.tabId
+                            Surface(
+                                shape = RoundedCornerShape(9.dp),
+                                color = if (isActive) engine.barColor.copy(alpha = 0.22f) else textColor.copy(alpha = 0.08f),
+                                border = BorderStroke(1.dp, if (isActive) engine.barColor else Color.Transparent),
+                                modifier = Modifier
+                                    .clickable {
+                                        onSwitchTab(tab.tabId)
+                                        showTabsStrip = false
+                                    }
+                                    .testTag("browser_tab_${idx + 1}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
+                                ) {
+                                    Text(
+                                        text = "${idx + 1}. ${tab.title}",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isActive) FontWeight.Bold else FontWeight.Normal,
+                                        color = if (isActive) engine.barColor else textColor.copy(alpha = 0.8f),
+                                        maxLines = 1
+                                    )
+                                    if (safeTabs.size > 1) {
+                                        Icon(
+                                            imageVector = Icons.Default.Close,
+                                            contentDescription = "Close tab",
+                                            tint = textColor.copy(alpha = 0.65f),
+                                            modifier = Modifier
+                                                .size(14.dp)
+                                                .clickable { onCloseTab(tab.tabId) }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+
+                        if (safeTabs.size < 6) {
+                            Surface(
+                                onClick = {
+                                    onOpenTab("https://10minutemail.com")
+                                    showTabsStrip = false
+                                },
+                                shape = RoundedCornerShape(9.dp),
+                                color = accent.copy(alpha = 0.16f),
+                                border = BorderStroke(1.dp, accent.copy(alpha = 0.45f)),
+                                modifier = Modifier.testTag("browser_new_tab_btn")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 5.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                ) {
+                                    Icon(Icons.Default.Add, contentDescription = "Open New Tab", tint = accent, modifier = Modifier.size(13.dp))
+                                    Text("Tab", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = accent)
+                                }
+                            }
+                        }
+                    }
+                }
+
+                // Collapsible Browser Tools Strip (opens when tapping ⋮ button)
+                AnimatedVisibility(
+                    visible = showBrowserTools,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .padding(horizontal = 6.dp, vertical = 4.dp),
+                        verticalArrangement = Arrangement.spacedBy(5.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                modifier = Modifier.weight(1f)
+                            ) {
+                                Icon(
+                                    Icons.Default.VerifiedUser,
+                                    contentDescription = null,
+                                    tint = engine.barColor,
+                                    modifier = Modifier.size(14.dp)
+                                )
+                                Text(
+                                    text = "${engine.title} · ${vm.manufacturer} ${vm.deviceModelCode} · ${androidVer.label}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = engine.barColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis
+                                )
+                            }
+                            Row(horizontalArrangement = Arrangement.spacedBy(5.dp), verticalAlignment = Alignment.CenterVertically) {
+                                Surface(
+                                    onClick = {
+                                        val wv = activePool.getWebView(vm.id, currentTab.tabId) ?: webViewRef
+                                        wipeBrowserSession(wv, vm.id, wipeGlobalCookies = !isMultiInstance)
+                                        onShowMessage("VM #${vm.id} storage & cache wiped")
+                                        wv?.loadUrl(currentUrl, customHeaders)
+                                        if (isMultiInstance && syncAllEnabled) {
+                                            onEmitSync(MultiSyncCommand.BrowserWipe(vm.id, tabId = currentTab.tabId))
+                                        }
+                                    },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = accent.copy(alpha = 0.14f),
+                                    modifier = Modifier.testTag("virtual_browser_wipe")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(Icons.Default.CleaningServices, contentDescription = "Wipe Session", tint = accent, modifier = Modifier.size(12.dp))
+                                        Text("Wipe", style = MaterialTheme.typography.labelSmall, color = accent, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                                Surface(
+                                    onClick = { showCredentialsDialog = true },
+                                    shape = RoundedCornerShape(6.dp),
+                                    color = accent.copy(alpha = 0.14f),
+                                    modifier = Modifier.testTag("browser_vault_btn")
+                                ) {
+                                    Row(
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
+                                        verticalAlignment = Alignment.CenterVertically,
+                                        horizontalArrangement = Arrangement.spacedBy(3.dp)
+                                    ) {
+                                        Icon(Icons.Default.Key, contentDescription = "View Saved Identity & Password", tint = accent, modifier = Modifier.size(12.dp))
+                                        Text("Vault", style = MaterialTheme.typography.labelSmall, color = accent, fontWeight = FontWeight.Bold)
+                                    }
+                                }
+                            }
+                        }
+
+                        // Copy / Paste / Smart Fill / Country / VPN / Quick Sites Strip
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
                     // Country Picker Chip (Selects country for unique names, phone & address)
                     Surface(
                         onClick = { showCountryDialog = true },
@@ -990,6 +1151,8 @@ fun VirtualBrowserApp(
                         )
                     }
                 }
+                }
+                }
 
                 // Live Sync Intent Banner (shows exact anti-duplicate status for the focused input field)
                 if (isMultiInstance && syncAllEnabled && activeFieldCategory != null) {
@@ -1239,7 +1402,9 @@ fun VirtualBrowserApp(
                             },
                             onTunnelError = { err ->
                                 vpnTunnelError = err
-                            }
+                            },
+                            requireVpnGate = requireVpnGate,
+                            vpnGateStatusText = vpnGateStatusText
                         )
                         wv.url?.takeIf { it.isNotBlank() }?.let { loaded ->
                             currentUrl = loaded
@@ -1249,6 +1414,104 @@ fun VirtualBrowserApp(
                         wv
                     }
                 )
+            }
+
+            // Hard Real-IP Kill-Switch Gate Overlay (never leaks real IP while waiting for VPN)
+            if (requireVpnGate && !vm.hasActiveVpnRoute && !systemVpnState.isConnected) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxSize()
+                        .background(Color(0xF0060B16))
+                        .padding(18.dp),
+                    contentAlignment = Alignment.Center
+                ) {
+                    Surface(
+                        shape = RoundedCornerShape(18.dp),
+                        color = Color(0xFF0E1729),
+                        border = BorderStroke(1.dp, Color(0xFF1E3A5F)),
+                        modifier = Modifier
+                            .widthIn(max = 360.dp)
+                            .fillMaxWidth()
+                            .testTag("vpn_gate_overlay")
+                    ) {
+                        Column(
+                            modifier = Modifier.padding(18.dp),
+                            horizontalAlignment = Alignment.CenterHorizontally,
+                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Shield,
+                                contentDescription = "Real-IP Kill-Switch Active",
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(34.dp)
+                            )
+                            Text(
+                                text = "Real-IP Kill-Switch ON",
+                                style = MaterialTheme.typography.labelMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color(0xFF38BDF8)
+                            )
+                            Text(
+                                text = "Securing ${currentCountry.displayName} (${currentCountry.isoAlpha2}) VPN...",
+                                style = MaterialTheme.typography.titleMedium,
+                                fontWeight = FontWeight.Bold,
+                                color = Color.White,
+                                textAlign = TextAlign.Center
+                            )
+                            if (isVpnBusy) {
+                                CircularProgressIndicator(
+                                    color = Color(0xFF38BDF8),
+                                    strokeWidth = 2.5.dp,
+                                    modifier = Modifier.size(22.dp)
+                                )
+                            }
+                            Text(
+                                text = vpnGateStatusText.ifBlank {
+                                    "Websites are paused so your real IP never leaks. This page will open automatically once VPN connects."
+                                },
+                                style = MaterialTheme.typography.bodySmall,
+                                color = Color(0xFF94A3B8),
+                                textAlign = TextAlign.Center
+                            )
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(8.dp)
+                            ) {
+                                Button(
+                                    onClick = onRetryVpn,
+                                    colors = ButtonDefaults.buttonColors(
+                                        containerColor = Color(0xFF0284C7),
+                                        contentColor = Color.White
+                                    ),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vpn_gate_retry_btn")
+                                ) {
+                                    Text("Retry VPN", maxLines = 1)
+                                }
+                                OutlinedButton(
+                                    onClick = onOpenVpnModal,
+                                    border = BorderStroke(1.dp, Color(0xFF34D399)),
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .testTag("vpn_gate_opensource_btn")
+                                ) {
+                                    Text("Free VPNs", color = Color(0xFF34D399), maxLines = 1)
+                                }
+                            }
+                            TextButton(
+                                onClick = onAllowDirectIp,
+                                modifier = Modifier.testTag("vpn_gate_allow_direct_btn")
+                            ) {
+                                Text(
+                                    text = "Allow Direct IP (Unprotected)",
+                                    color = Color(0xFF94A3B8),
+                                    style = MaterialTheme.typography.labelMedium
+                                )
+                            }
+                        }
+                    }
+                }
             }
         }
     }

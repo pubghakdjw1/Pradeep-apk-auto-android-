@@ -1,10 +1,13 @@
 package com.example.ui.screens
 
 import androidx.activity.compose.BackHandler
+import androidx.compose.animation.AnimatedVisibility
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
 import androidx.compose.animation.fadeIn
 import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.ExperimentalFoundationApi
 import androidx.compose.foundation.background
@@ -43,14 +46,18 @@ import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ErrorOutline
 import androidx.compose.material.icons.filled.ExpandLess
 import androidx.compose.material.icons.filled.ExpandMore
+import androidx.compose.material.icons.filled.Fullscreen
+import androidx.compose.material.icons.filled.FullscreenExit
 import androidx.compose.material.icons.filled.Home
 import androidx.compose.material.icons.filled.Pause
 import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Send
+import androidx.compose.material.icons.filled.Shield
 import androidx.compose.material.icons.filled.Sync
 import androidx.compose.material.icons.filled.SyncDisabled
+import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Visibility
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.AssistChip
@@ -226,7 +233,9 @@ fun MultiVmSessionScreen(
     onOpenUrlInBrowser: (Long, String) -> Unit,
     onRunTerminalCommand: (Long, String) -> Unit,
     onOpenCustomizer: (Long) -> Unit,
-    onShowMessage: (String) -> Unit
+    onShowMessage: (String) -> Unit,
+    onRetrySessionVpn: () -> Unit = {},
+    onAllowDirectHostIp: (Boolean) -> Unit = {}
 ) {
     val ms = uiState.multiSession
     val runningVms = remember(uiState.devices, ms.runningVmIds) {
@@ -244,7 +253,9 @@ fun MultiVmSessionScreen(
         runningVms.indexOfFirst { it.id == frontVm?.id }.coerceAtLeast(0)
     }
 
-    var splitMode by remember { mutableStateOf(StageSplitMode.BALANCED) }
+    var splitMode by remember { mutableStateOf(StageSplitMode.FOCUS_FRONT) }
+    var showTopTools by remember { mutableStateOf(false) }
+    var showFullQueue by remember { mutableStateOf(false) }
     var workerFilter by remember { mutableStateOf(WorkerFilter.ALL) }
     var showAddDialog by remember { mutableStateOf(false) }
     var showExitDialog by remember { mutableStateOf(false) }
@@ -254,7 +265,9 @@ fun MultiVmSessionScreen(
     var showDelayDialog by remember { mutableStateOf(false) }
     var showMasterVpnDialog by remember { mutableStateOf(false) }
     var frontWebViewportPx by remember { mutableStateOf(0 to 0) }
-    var masterUrlInput by remember { mutableStateOf("https://mydevice.io") }
+    var masterUrlInput by remember { mutableStateOf("https://whoer.net/") }
+    val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
+    val requireVpnGate = !ms.allowDirectHostIp
 
     val workingCount = runningVms.count {
         val st = ms.runtimes[it.id]?.workerStatus ?: WorkerStatus.IDLE
@@ -307,33 +320,47 @@ fun MultiVmSessionScreen(
             syncInputMode = ms.syncInputMode,
             syncEvents = syncEvents,
             webViewPool = webViewPool,
+            requireVpnGate = requireVpnGate,
+            vpnGateStatusText = ms.vpnOperationStatus,
             onBrowserLoaded = onReportBrowserLoaded,
             onBrowserError = onReportBrowserError,
             onWebCopy = onReportWebCopy
         )
 
-        // Master Multi-Device Header & Sync Bar
+        val activeVpnCount = runningVms.count { it.hasActiveVpnRoute }
+        val vpnBadgeColor = when {
+            activeVpnCount == runningVms.size && runningVms.isNotEmpty() -> Color(0xFF34D399)
+            systemVpnState.isConnected -> Color(0xFF34D399)
+            ms.isVpnOperationBusy -> Color(0xFF38BDF8)
+            activeVpnCount > 0 -> Color(0xFFFBBF24)
+            else -> Color(0xFFFB7185)
+        }
+
+        // Sleek Single 48dp Top Bar (Maximizes live Android viewport!)
         Surface(
             color = Color(0xFF0A111F),
             tonalElevation = 4.dp
         ) {
-            Column(modifier = Modifier.fillMaxWidth().padding(horizontal = 10.dp, vertical = 6.dp)) {
+            Column(modifier = Modifier.fillMaxWidth()) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(48.dp)
+                        .padding(start = 10.dp, end = 4.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(5.dp),
+                        horizontalArrangement = Arrangement.spacedBy(6.dp),
                         modifier = Modifier
                             .weight(1f)
                             .horizontalScroll(rememberScrollState())
                     ) {
-                        Box(modifier = Modifier.size(9.dp).clip(CircleShape).background(Color(0xFF34D399)))
+                        Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(Color(0xFF34D399)))
                         Text(
-                            text = "${runningVms.size} Live",
-                            style = MaterialTheme.typography.titleMedium,
+                            text = "${runningVms.size}",
+                            style = MaterialTheme.typography.titleSmall,
                             fontWeight = FontWeight.Bold,
                             color = Color.White
                         )
@@ -356,234 +383,316 @@ fun MultiVmSessionScreen(
                                     modifier = Modifier.size(13.dp)
                                 )
                                 Text(
-                                    text = if (ms.syncAllEnabled) "SYNC ON" else "SYNC OFF",
+                                    text = if (ms.syncAllEnabled) "SYNC" else "SOLO",
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
                                     color = if (ms.syncAllEnabled) Color(0xFF34D399) else Color(0xFFCBD5E1)
                                 )
                             }
                         }
-                        if (ms.syncAllEnabled) {
-                            val isSmart = ms.syncInputMode == SyncInputMode.SMART_UNIQUE
-                            val modeColor = if (isSmart) Color(0xFF22D3EE) else Color(0xFFFBBF24)
-                            Surface(
-                                onClick = onToggleSyncInputMode,
-                                shape = RoundedCornerShape(50),
-                                color = modeColor.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, modeColor),
-                                modifier = Modifier.testTag("multi_sync_input_mode_pill")
+
+                        // Tappable Live VPN Shield Pill (opens Master VPN modal)
+                        Surface(
+                            onClick = { showMasterVpnDialog = true },
+                            shape = RoundedCornerShape(50),
+                            color = vpnBadgeColor.copy(alpha = 0.16f),
+                            border = BorderStroke(1.dp, vpnBadgeColor),
+                            modifier = Modifier.testTag("master_vpn_chip")
+                        ) {
+                            Row(
+                                modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                verticalAlignment = Alignment.CenterVertically,
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
+                                Icon(
+                                    imageVector = Icons.Default.Shield,
+                                    contentDescription = "Open VPN Manager",
+                                    tint = vpnBadgeColor,
+                                    modifier = Modifier.size(13.dp)
+                                )
                                 Text(
-                                    text = if (isSmart) "UNIQUE" else "SAME",
+                                    text = when {
+                                        systemVpnState.isConnected -> "VPN ON"
+                                        ms.isVpnOperationBusy -> "$activeVpnCount/${runningVms.size}..."
+                                        else -> "VPN $activeVpnCount/${runningVms.size}"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.Bold,
-                                    color = modeColor,
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                    color = vpnBadgeColor
                                 )
                             }
-                            val hasDelay = ms.syncDelayPreset != SyncDelayPreset.INSTANT
-                            val delayColor = if (hasDelay) Color(0xFFA78BFA) else Color(0xFF94A3B8)
-                            Surface(
-                                onClick = { showDelayDialog = true },
-                                shape = RoundedCornerShape(50),
-                                color = delayColor.copy(alpha = 0.16f),
-                                border = BorderStroke(1.dp, delayColor),
-                                modifier = Modifier.testTag("multi_sync_delay_pill")
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(3.dp)
-                                ) {
-                                    Icon(
-                                        imageVector = Icons.Default.Schedule,
-                                        contentDescription = "Random Delay Gap",
-                                        tint = delayColor,
-                                        modifier = Modifier.size(12.dp)
-                                    )
-                                    Text(
-                                        text = ms.syncDelayPreset.shortLabel,
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.Bold,
-                                        color = delayColor
-                                    )
-                                }
-                            }
                         }
+
                         if (errorCount > 0) {
                             Surface(
-                                onClick = { workerFilter = WorkerFilter.ERROR },
+                                onClick = {
+                                    workerFilter = WorkerFilter.ERROR
+                                    showFullQueue = true
+                                },
                                 shape = RoundedCornerShape(50),
                                 color = Color(0xFFEF4444).copy(alpha = 0.24f),
                                 border = BorderStroke(1.dp, Color(0xFFFB7185))
                             ) {
                                 Row(
-                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
                                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                                 ) {
-                                    Icon(Icons.Default.ErrorOutline, contentDescription = "Errors", tint = Color(0xFFFB7185), modifier = Modifier.size(13.dp))
-                                    Text("$errorCount Err", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB7185), fontWeight = FontWeight.Bold)
+                                    Icon(Icons.Default.ErrorOutline, contentDescription = "Errors", tint = Color(0xFFFB7185), modifier = Modifier.size(12.dp))
+                                    Text("$errorCount", style = MaterialTheme.typography.labelSmall, color = Color(0xFFFB7185), fontWeight = FontWeight.Bold)
                                 }
                             }
                         }
                     }
 
                     Row(verticalAlignment = Alignment.CenterVertically) {
-                        IconButton(onClick = onSpawnRandomVm, modifier = Modifier.size(34.dp).testTag("multi_spawn_random_btn")) {
-                            Icon(Icons.Default.AddCircleOutline, contentDescription = "Spawn Random VM", tint = Color(0xFF38BDF8))
-                        }
-                        if (availableToAdd.isNotEmpty() && runningVms.size < 24) {
-                            IconButton(onClick = { showAddDialog = true }, modifier = Modifier.size(34.dp).testTag("multi_add_vm_button")) {
-                                Icon(Icons.Default.Add, contentDescription = "Add Saved VM", tint = Color.White)
-                            }
-                        }
-                        IconButton(onClick = onRebootAll, modifier = Modifier.size(34.dp)) {
-                            Icon(Icons.Default.Refresh, contentDescription = "Reboot All", tint = Color.White)
-                        }
-                        IconButton(onClick = { showExitDialog = true }, modifier = Modifier.size(34.dp).testTag("multi_power_off_all")) {
-                            Icon(Icons.Default.PowerSettingsNew, contentDescription = "Power Off All", tint = Color(0xFFFB7185))
-                        }
-                    }
-                }
-
-                // Master Broadcast Bar
-                Row(
-                    modifier = Modifier.fillMaxWidth().padding(top = 4.dp),
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    OutlinedTextField(
-                        value = masterUrlInput,
-                        onValueChange = { masterUrlInput = it },
-                        singleLine = true,
-                        placeholder = { Text("Run URL across all ${runningVms.size} devices...", style = MaterialTheme.typography.labelSmall) },
-                        textStyle = MaterialTheme.typography.labelMedium.copy(color = Color.White),
-                        keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
-                        keyboardActions = KeyboardActions(onGo = { onBroadcastUrl(masterUrlInput) }),
-                        shape = RoundedCornerShape(12.dp),
-                        colors = OutlinedTextFieldDefaults.colors(
-                            focusedBorderColor = Color(0xFF22D3EE),
-                            unfocusedBorderColor = Color(0xFF1E293B)
-                        ),
-                        modifier = Modifier.weight(1f).height(44.dp)
-                    )
-                    IconButton(
-                        onClick = { onBroadcastUrl(masterUrlInput) },
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(12.dp))
-                            .background(Color(0xFF22D3EE).copy(alpha = 0.22f))
-                            .testTag("multi_broadcast_url_btn")
-                    ) {
-                        Icon(Icons.Default.Send, contentDescription = "Sync URL to All", tint = Color(0xFF22D3EE), modifier = Modifier.size(18.dp))
-                    }
-                }
-
-                val anchorId = frontVm?.id ?: runningVms.firstOrNull()?.id ?: 0L
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .horizontalScroll(rememberScrollState())
-                        .padding(top = 4.dp),
-                    horizontalArrangement = Arrangement.spacedBy(6.dp)
-                ) {
-                    AssistChip(
-                        onClick = { onVirtualHome(anchorId) },
-                        leadingIcon = { Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(14.dp)) },
-                        label = { Text("All Home", style = MaterialTheme.typography.labelSmall) }
-                    )
-                    val frontGeo = frontVm?.let { VirtualIdentityCatalog.resolveGeoTimezone(it) }
-                    AssistChip(
-                        onClick = { showMasterCountryDialog = true },
-                        leadingIcon = { Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
-                        label = {
-                            val labelTxt = if (frontGeo != null) {
-                                "Country: ${frontGeo.country.code} · ${frontGeo.gmtLabel}"
-                            } else {
-                                "Country: ${IdentityCountry.fromNameOrCode(frontVm?.personaCountry).code}"
-                            }
-                            Text(labelTxt, style = MaterialTheme.typography.labelSmall)
-                        },
-                        modifier = Modifier.testTag("master_country_chip")
-                    )
-                    val activeVpnCount = runningVms.count { it.hasActiveVpnRoute }
-                    AssistChip(
-                        onClick = { showMasterVpnDialog = true },
-                        leadingIcon = {
+                        IconButton(
+                            onClick = { showTopTools = !showTopTools },
+                            modifier = Modifier.testTag("multi_tools_toggle_btn")
+                        ) {
                             Icon(
-                                imageVector = Icons.Default.Security,
-                                contentDescription = null,
-                                modifier = Modifier.size(14.dp),
-                                tint = if (activeVpnCount > 0) Color(0xFF34D399) else Color(0xFFFBBF24)
+                                imageVector = Icons.Default.Tune,
+                                contentDescription = "Toggle Multi-VM Tools",
+                                tint = if (showTopTools) Color(0xFF38BDF8) else Color(0xFFE2E8F0),
+                                modifier = Modifier.size(20.dp)
                             )
-                        },
-                        label = {
-                            Text(
-                                text = if (ms.isVpnOperationBusy) "VPN: Syncing..." else "VPN: $activeVpnCount/${runningVms.size}",
-                                style = MaterialTheme.typography.labelSmall
+                        }
+                        IconButton(
+                            onClick = {
+                                splitMode = if (splitMode == StageSplitMode.EXPAND_QUEUE) {
+                                    showFullQueue = false
+                                    StageSplitMode.FOCUS_FRONT
+                                } else {
+                                    showFullQueue = !showFullQueue
+                                    if (showFullQueue) StageSplitMode.BALANCED else StageSplitMode.FOCUS_FRONT
+                                }
+                            },
+                            modifier = Modifier.testTag("multi_fullscreen_toggle_btn")
+                        ) {
+                            Icon(
+                                imageVector = if (showFullQueue) Icons.Default.Fullscreen else Icons.Default.FullscreenExit,
+                                contentDescription = "Toggle Full Screen View",
+                                tint = if (!showFullQueue) Color(0xFF34D399) else Color(0xFFE2E8F0),
+                                modifier = Modifier.size(20.dp)
                             )
-                        },
-                        modifier = Modifier.testTag("master_vpn_chip")
-                    )
-                    AssistChip(
-                        onClick = { onTriggerSmartAutoFill(anchorId) },
-                        leadingIcon = { Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF34D399)) },
-                        label = { Text("Fill All Forms", style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("master_fill_all_chip")
-                    )
-                    AssistChip(
-                        onClick = { onTriggerPasteAll(anchorId, false) },
-                        leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFC4B5FD)) },
-                        label = { Text("Paste Each", style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("master_paste_each_chip")
-                    )
-                    AssistChip(
-                        onClick = { onTriggerGrabOtp(anchorId) },
-                        leadingIcon = { Icon(Icons.Default.Pin, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF22D3EE)) },
-                        label = { Text("Grab OTP", style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("master_grab_otp_chip")
-                    )
-                    AssistChip(
-                        onClick = { showAllVaultDialog = true },
-                        leadingIcon = { Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFFBBF24)) },
-                        label = { Text("All Vault", style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("master_vault_chip")
-                    )
-                    AssistChip(
-                        onClick = { showGuideDialog = true },
-                        leadingIcon = { Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
-                        label = { Text("Guide", style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("master_guide_chip")
-                    )
-                    AssistChip(
-                        onClick = onOpenMapsPerCountry,
-                        label = { Text("Google Maps", style = MaterialTheme.typography.labelSmall) },
-                        modifier = Modifier.testTag("master_maps_chip")
-                    )
-                    AssistChip(onClick = { onBroadcastUrl("https://whoer.net/") }, label = { Text("Whoer.net", style = MaterialTheme.typography.labelSmall) }, modifier = Modifier.testTag("master_whoer_chip"))
-                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_STORE) }, label = { Text("Play Store", style = MaterialTheme.typography.labelSmall) })
-                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_SERVICES) }, label = { Text("GMS", style = MaterialTheme.typography.labelSmall) })
-                    AssistChip(onClick = { onBroadcastUrl("https://10minutemail.com") }, label = { Text("10MinMail", style = MaterialTheme.typography.labelSmall) })
-                    AssistChip(onClick = { onBroadcastUrl("https://mydevice.io") }, label = { Text("MyDevice.io", style = MaterialTheme.typography.labelSmall) })
-                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.BROWSER_CHROME) }, label = { Text("Chrome", style = MaterialTheme.typography.labelSmall) })
-                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.BROWSER_SAMSUNG) }, label = { Text("Samsung Net", style = MaterialTheme.typography.labelSmall) })
-                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.TERMINAL) }, label = { Text("Terminal", style = MaterialTheme.typography.labelSmall) })
-                    AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.FILES) }, label = { Text("Files", style = MaterialTheme.typography.labelSmall) })
-                    if (errorCount > 0) {
-                        AssistChip(onClick = onRetryErrors, label = { Text("Retry Errors", style = MaterialTheme.typography.labelSmall) })
+                        }
+                        IconButton(
+                            onClick = onSpawnRandomVm,
+                            modifier = Modifier.testTag("multi_spawn_random_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.AddCircleOutline,
+                                contentDescription = "Spawn Random VM",
+                                tint = Color(0xFF38BDF8),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                        IconButton(
+                            onClick = { showExitDialog = true },
+                            modifier = Modifier.testTag("multi_power_off_all")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.PowerSettingsNew,
+                                contentDescription = "Power Off All",
+                                tint = Color(0xFFFB7185),
+                                modifier = Modifier.size(20.dp)
+                            )
+                        }
+                    }
+                }
+
+                // Collapsible Master Tools Panel (Broadcast URL + Quick Action Chips)
+                AnimatedVisibility(
+                    visible = showTopTools,
+                    enter = expandVertically() + fadeIn(),
+                    exit = shrinkVertically() + fadeOut()
+                ) {
+                    Column(
+                        modifier = Modifier
+                            .fillMaxWidth()
+                            .background(Color(0xFF070E1A))
+                            .padding(horizontal = 10.dp, vertical = 6.dp),
+                        verticalArrangement = Arrangement.spacedBy(6.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            OutlinedTextField(
+                                value = masterUrlInput,
+                                onValueChange = { masterUrlInput = it },
+                                singleLine = true,
+                                placeholder = { Text("Run URL across all ${runningVms.size} devices...", style = MaterialTheme.typography.labelSmall) },
+                                textStyle = MaterialTheme.typography.labelMedium.copy(color = Color.White),
+                                keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
+                                keyboardActions = KeyboardActions(onGo = {
+                                    onBroadcastUrl(masterUrlInput)
+                                    showTopTools = false
+                                }),
+                                shape = RoundedCornerShape(12.dp),
+                                colors = OutlinedTextFieldDefaults.colors(
+                                    focusedBorderColor = Color(0xFF22D3EE),
+                                    unfocusedBorderColor = Color(0xFF1E293B)
+                                ),
+                                modifier = Modifier.weight(1f).height(46.dp)
+                            )
+                            IconButton(
+                                onClick = {
+                                    onBroadcastUrl(masterUrlInput)
+                                    showTopTools = false
+                                },
+                                modifier = Modifier
+                                    .clip(RoundedCornerShape(12.dp))
+                                    .background(Color(0xFF22D3EE).copy(alpha = 0.22f))
+                                    .testTag("multi_broadcast_url_btn")
+                            ) {
+                                Icon(Icons.Default.Send, contentDescription = "Sync URL to All", tint = Color(0xFF22D3EE), modifier = Modifier.size(18.dp))
+                            }
+                        }
+
+                        val anchorId = frontVm?.id ?: runningVms.firstOrNull()?.id ?: 0L
+                        Row(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            AssistChip(
+                                onClick = {
+                                    onBroadcastUrl("https://whoer.net/")
+                                    showTopTools = false
+                                },
+                                label = { Text("Whoer.net", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_whoer_chip")
+                            )
+                            AssistChip(
+                                onClick = { onRetrySessionVpn() },
+                                leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
+                                label = { Text("Retry VPN", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_retry_vpn_chip")
+                            )
+                            AssistChip(
+                                onClick = { onAllowDirectHostIp(!ms.allowDirectHostIp) },
+                                leadingIcon = {
+                                    Icon(
+                                        Icons.Default.Shield,
+                                        contentDescription = null,
+                                        modifier = Modifier.size(14.dp),
+                                        tint = if (ms.allowDirectHostIp) Color(0xFFFB7185) else Color(0xFF34D399)
+                                    )
+                                },
+                                label = {
+                                    Text(
+                                        if (ms.allowDirectHostIp) "Kill-Switch OFF" else "Kill-Switch ON",
+                                        style = MaterialTheme.typography.labelSmall
+                                    )
+                                },
+                                modifier = Modifier.testTag("master_killswitch_chip")
+                            )
+                            val frontGeo = frontVm?.let { VirtualIdentityCatalog.resolveGeoTimezone(it) }
+                            AssistChip(
+                                onClick = { showMasterCountryDialog = true },
+                                leadingIcon = { Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
+                                label = {
+                                    val labelTxt = if (frontGeo != null) {
+                                        "${frontGeo.country.code} · ${frontGeo.gmtLabel}"
+                                    } else {
+                                        IdentityCountry.fromNameOrCode(frontVm?.personaCountry).code
+                                    }
+                                    Text(labelTxt, style = MaterialTheme.typography.labelSmall)
+                                },
+                                modifier = Modifier.testTag("master_country_chip")
+                            )
+                            if (ms.syncAllEnabled) {
+                                val isSmart = ms.syncInputMode == SyncInputMode.SMART_UNIQUE
+                                AssistChip(
+                                    onClick = onToggleSyncInputMode,
+                                    label = { Text(if (isSmart) "UNIQUE" else "SAME", style = MaterialTheme.typography.labelSmall) },
+                                    modifier = Modifier.testTag("multi_sync_input_mode_pill")
+                                )
+                                AssistChip(
+                                    onClick = { showDelayDialog = true },
+                                    leadingIcon = { Icon(Icons.Default.Schedule, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFA78BFA)) },
+                                    label = { Text(ms.syncDelayPreset.shortLabel, style = MaterialTheme.typography.labelSmall) },
+                                    modifier = Modifier.testTag("multi_sync_delay_pill")
+                                )
+                            }
+                            AssistChip(
+                                onClick = { onVirtualHome(anchorId) },
+                                leadingIcon = { Icon(Icons.Default.Home, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = { Text("All Home", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            AssistChip(
+                                onClick = { onTriggerSmartAutoFill(anchorId) },
+                                leadingIcon = { Icon(Icons.Default.AutoFixHigh, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF34D399)) },
+                                label = { Text("Fill All", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_fill_all_chip")
+                            )
+                            AssistChip(
+                                onClick = { onTriggerPasteAll(anchorId, false) },
+                                leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFC4B5FD)) },
+                                label = { Text("Paste Each", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_paste_each_chip")
+                            )
+                            AssistChip(
+                                onClick = { onTriggerGrabOtp(anchorId) },
+                                leadingIcon = { Icon(Icons.Default.Pin, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF22D3EE)) },
+                                label = { Text("Grab OTP", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_grab_otp_chip")
+                            )
+                            AssistChip(
+                                onClick = { showAllVaultDialog = true },
+                                leadingIcon = { Icon(Icons.Default.Key, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFFFBBF24)) },
+                                label = { Text("All Vault", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_vault_chip")
+                            )
+                            if (availableToAdd.isNotEmpty() && runningVms.size < 24) {
+                                AssistChip(
+                                    onClick = { showAddDialog = true },
+                                    leadingIcon = { Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                    label = { Text("Add VM", style = MaterialTheme.typography.labelSmall) },
+                                    modifier = Modifier.testTag("multi_add_vm_button")
+                                )
+                            }
+                            AssistChip(
+                                onClick = onRebootAll,
+                                leadingIcon = { Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp)) },
+                                label = { Text("Reboot All", style = MaterialTheme.typography.labelSmall) }
+                            )
+                            AssistChip(
+                                onClick = { showGuideDialog = true },
+                                leadingIcon = { Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, modifier = Modifier.size(14.dp), tint = Color(0xFF38BDF8)) },
+                                label = { Text("Guide", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_guide_chip")
+                            )
+                            AssistChip(
+                                onClick = onOpenMapsPerCountry,
+                                label = { Text("Maps", style = MaterialTheme.typography.labelSmall) },
+                                modifier = Modifier.testTag("master_maps_chip")
+                            )
+                            AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_STORE) }, label = { Text("Play Store", style = MaterialTheme.typography.labelSmall) })
+                            AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.PLAY_SERVICES) }, label = { Text("GMS", style = MaterialTheme.typography.labelSmall) })
+                            AssistChip(onClick = { onBroadcastUrl("https://10minutemail.com") }, label = { Text("10MinMail", style = MaterialTheme.typography.labelSmall) })
+                            AssistChip(onClick = { onBroadcastUrl("https://mydevice.io") }, label = { Text("MyDevice.io", style = MaterialTheme.typography.labelSmall) })
+                            AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.TERMINAL) }, label = { Text("Terminal", style = MaterialTheme.typography.labelSmall) })
+                            AssistChip(onClick = { onLaunchApp(anchorId, VirtualAppId.FILES) }, label = { Text("Files", style = MaterialTheme.typography.labelSmall) })
+                            if (errorCount > 0) {
+                                AssistChip(onClick = onRetryErrors, label = { Text("Retry Errors", style = MaterialTheme.typography.labelSmall) })
+                            }
+                        }
                     }
                 }
             }
         }
 
-        // Front Stage (Single Comfortable Full Device View)
-        val stageWeight = when (splitMode) {
-            StageSplitMode.BALANCED -> 0.58f
-            StageSplitMode.FOCUS_FRONT -> 0.78f
-            StageSplitMode.EXPAND_QUEUE -> 0.30f
+        // Front Stage — Edge-to-Edge Spacious Full Android Viewport (~85% height by default!)
+        val stageWeight = when {
+            !showFullQueue -> 1f
+            splitMode == StageSplitMode.EXPAND_QUEUE -> 0.35f
+            else -> 0.62f
         }
-        val queueWeight = 1f - stageWeight
 
         if (frontVm != null) {
             val frontRt = ms.runtimes[frontVm.id] ?: RuntimeOsState()
@@ -594,60 +703,69 @@ fun MultiVmSessionScreen(
                 modifier = Modifier
                     .weight(stageWeight)
                     .fillMaxWidth()
-                    .padding(horizontal = 8.dp, vertical = 6.dp),
+                    .padding(horizontal = 2.dp, vertical = 2.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                // Active Front Device Banner
+                // Razor-thin Active Device Strip (24dp)
                 Row(
                     modifier = Modifier
-                        .widthIn(max = 520.dp)
+                        .widthIn(max = 580.dp)
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(topStart = 14.dp, topEnd = 14.dp))
+                        .height(24.dp)
+                        .clip(RoundedCornerShape(topStart = 10.dp, topEnd = 10.dp))
                         .background(
                             Brush.horizontalGradient(
-                                listOf(frontAccent.copy(alpha = 0.24f), Color(0xFF0E1728))
+                                listOf(frontAccent.copy(alpha = 0.22f), Color(0xFF0C1424))
                             )
                         )
-                        .padding(horizontal = 10.dp, vertical = 5.dp),
+                        .padding(horizontal = 8.dp),
                     horizontalArrangement = Arrangement.SpaceBetween,
                     verticalAlignment = Alignment.CenterVertically
                 ) {
                     Row(
                         verticalAlignment = Alignment.CenterVertically,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp),
+                        horizontalArrangement = Arrangement.spacedBy(5.dp),
                         modifier = Modifier.weight(1f)
                     ) {
-                        Surface(shape = RoundedCornerShape(6.dp), color = frontAccent) {
-                            Text(
-                                text = "VIEWING #${frontIndex + 1}",
-                                style = MaterialTheme.typography.labelSmall,
-                                fontWeight = FontWeight.Bold,
-                                color = Color(0xFF040A12),
-                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 2.dp)
-                            )
-                        }
                         Text(
-                            text = "${frontVm.name} · ${frontVm.manufacturer} ${frontVm.deviceModel} (${frontVer.label})",
-                            style = MaterialTheme.typography.labelMedium,
+                            text = "#${frontIndex + 1}",
+                            style = MaterialTheme.typography.labelSmall,
+                            fontWeight = FontWeight.Bold,
+                            color = frontAccent
+                        )
+                        Text(
+                            text = "${frontVm.manufacturer} ${frontVm.deviceModel} · ${frontVer.label}",
+                            style = MaterialTheme.typography.labelSmall,
                             color = Color.White,
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
                     }
-                    StatusPill(status = frontRt.workerStatus)
+                    val frontVpnChip = when {
+                        frontVm.hasActiveVpnRoute -> "${VmProxyHealthService.normalizeCountryIso(frontVm.vpnExitCountry).ifBlank { "VPN" }} ${frontVm.vpnLatencyMs}ms"
+                        systemVpnState.isConnected -> "VPN ON"
+                        requireVpnGate -> "GATE"
+                        else -> "DIRECT"
+                    }
+                    Text(
+                        text = frontVpnChip,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontWeight = FontWeight.Bold,
+                        color = if (frontVm.hasActiveVpnRoute || systemVpnState.isConnected) Color(0xFF34D399) else Color(0xFF38BDF8)
+                    )
                 }
 
                 // Full Interactive Front Phone Frame
                 Box(
                     modifier = Modifier
                         .weight(1f)
-                        .widthIn(max = 520.dp)
+                        .widthIn(max = 580.dp)
                         .fillMaxWidth()
-                        .clip(RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp))
+                        .clip(RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp))
                         .border(
-                            width = 1.5.dp,
-                            color = frontAccent.copy(alpha = 0.65f),
-                            shape = RoundedCornerShape(bottomStart = 18.dp, bottomEnd = 18.dp)
+                            width = 1.dp,
+                            color = frontAccent.copy(alpha = 0.45f),
+                            shape = RoundedCornerShape(bottomStart = 14.dp, bottomEnd = 14.dp)
                         )
                         .background(Color.Black)
                 ) {
@@ -724,26 +842,32 @@ fun MultiVmSessionScreen(
                         onShowMessage = onShowMessage,
                         onConnectOpenVpn = onConnectOpenVpn,
                         onDisconnectOpenVpn = onDisconnectOpenVpn,
-                        onVpnBookPasswordChange = onVpnBookPasswordChange
+                        onVpnBookPasswordChange = onVpnBookPasswordChange,
+                        requireVpnGate = requireVpnGate,
+                        vpnGateStatusText = ms.vpnOperationStatus,
+                        isVpnBusy = ms.isVpnOperationBusy,
+                        onRetryVpn = onRetrySessionVpn,
+                        onOpenVpnModal = { showMasterVpnDialog = true },
+                        onAllowDirectIp = { onAllowDirectHostIp(true) }
                     )
                 }
             }
         }
 
-        // Bottom Live Line-by-Line Device Queue
-        Surface(
-            modifier = Modifier
-                .weight(queueWeight)
-                .fillMaxWidth(),
-            color = Color(0xFF080E1B),
-            shape = RoundedCornerShape(topStart = 20.dp, topEnd = 20.dp),
-            border = BorderStroke(1.dp, Color(0xFF1B2842))
-        ) {
-            Column(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
+        // Bottom Device Dock (Slim 50dp horizontal switcher pills by default; expands to full queue on tap!)
+        if (!showFullQueue) {
+            Surface(
+                modifier = Modifier.fillMaxWidth(),
+                color = Color(0xFF080E1B),
+                border = BorderStroke(1.dp, Color(0xFF162238))
+            ) {
                 Row(
-                    modifier = Modifier.fillMaxWidth(),
-                    horizontalArrangement = Arrangement.SpaceBetween,
-                    verticalAlignment = Alignment.CenterVertically
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(50.dp)
+                        .padding(start = 8.dp, end = 2.dp),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     Row(
                         modifier = Modifier
@@ -752,53 +876,135 @@ fun MultiVmSessionScreen(
                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                         verticalAlignment = Alignment.CenterVertically
                     ) {
-                        QueueFilterChip("All (${runningVms.size})", workerFilter == WorkerFilter.ALL, Color(0xFF38BDF8)) { workerFilter = WorkerFilter.ALL }
-                        QueueFilterChip("Active ($workingCount)", workerFilter == WorkerFilter.WORKING, Color(0xFF34D399)) { workerFilter = WorkerFilter.WORKING }
-                        QueueFilterChip("Paused ($pausedCount)", workerFilter == WorkerFilter.PAUSED, Color(0xFFFBBF24)) { workerFilter = WorkerFilter.PAUSED }
-                        QueueFilterChip("Errors ($errorCount)", workerFilter == WorkerFilter.ERROR, Color(0xFFFB7185)) { workerFilter = WorkerFilter.ERROR }
+                        runningVms.forEachIndexed { idx, vm ->
+                            val rt = ms.runtimes[vm.id] ?: RuntimeOsState()
+                            val isViewing = frontVm?.id == vm.id
+                            val dotColor = when {
+                                rt.workerStatus == WorkerStatus.ERROR -> Color(0xFFFB7185)
+                                rt.workerStatus == WorkerStatus.PAUSED -> Color(0xFFFBBF24)
+                                vm.hasActiveVpnRoute || systemVpnState.isConnected -> Color(0xFF34D399)
+                                requireVpnGate -> Color(0xFF38BDF8)
+                                else -> Color(0xFF94A3B8)
+                            }
+                            val isoTag = if (vm.hasActiveVpnRoute) {
+                                VmProxyHealthService.normalizeCountryIso(vm.vpnExitCountry)
+                                    .ifBlank { IdentityCountry.fromNameOrCode(vm.personaCountry).isoAlpha2 }
+                            } else {
+                                IdentityCountry.fromNameOrCode(vm.personaCountry).isoAlpha2
+                            }
+                            Surface(
+                                onClick = { onSelectFrontVm(vm.id) },
+                                shape = RoundedCornerShape(50),
+                                color = if (isViewing) Color(0xFF132642) else Color(0xFF0E1728),
+                                border = BorderStroke(
+                                    width = if (isViewing) 1.5.dp else 1.dp,
+                                    color = if (isViewing) Color(0xFF38BDF8) else Color(0xFF1E2E4A)
+                                ),
+                                modifier = Modifier.testTag("dock_vm_chip_${idx + 1}")
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(5.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(dotColor)
+                                    )
+                                    Text(
+                                        text = "#${idx + 1} $isoTag",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        fontWeight = if (isViewing) FontWeight.Bold else FontWeight.Medium,
+                                        color = if (isViewing) Color.White else Color(0xFFCBD5E1)
+                                    )
+                                }
+                            }
+                        }
                     }
 
                     IconButton(
                         onClick = {
-                            splitMode = when (splitMode) {
-                                StageSplitMode.BALANCED -> StageSplitMode.EXPAND_QUEUE
-                                StageSplitMode.EXPAND_QUEUE -> StageSplitMode.FOCUS_FRONT
-                                StageSplitMode.FOCUS_FRONT -> StageSplitMode.BALANCED
-                            }
+                            showFullQueue = true
+                            splitMode = StageSplitMode.BALANCED
                         },
-                        modifier = Modifier.size(34.dp).testTag("toggle_queue_size_btn")
+                        modifier = Modifier.testTag("toggle_queue_size_btn")
                     ) {
                         Icon(
-                            imageVector = if (splitMode == StageSplitMode.EXPAND_QUEUE) Icons.Default.ExpandMore else Icons.Default.ExpandLess,
-                            contentDescription = "Resize device queue",
+                            imageVector = Icons.Default.ExpandLess,
+                            contentDescription = "Expand device queue",
                             tint = Color(0xFF94A3B8)
                         )
                     }
                 }
+            }
+        } else {
+            // Full Expanded Line-by-Line Device Queue (on demand)
+            val queueWeight = (1f - stageWeight).coerceAtLeast(0.28f)
+            Surface(
+                modifier = Modifier
+                    .weight(queueWeight)
+                    .fillMaxWidth(),
+                color = Color(0xFF080E1B),
+                shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+                border = BorderStroke(1.dp, Color(0xFF1B2842))
+            ) {
+                Column(modifier = Modifier.fillMaxSize().padding(horizontal = 10.dp, vertical = 6.dp)) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                        verticalAlignment = Alignment.CenterVertically
+                    ) {
+                        Row(
+                            modifier = Modifier
+                                .weight(1f)
+                                .horizontalScroll(rememberScrollState()),
+                            horizontalArrangement = Arrangement.spacedBy(6.dp),
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            QueueFilterChip("All (${runningVms.size})", workerFilter == WorkerFilter.ALL, Color(0xFF38BDF8)) { workerFilter = WorkerFilter.ALL }
+                            QueueFilterChip("Active ($workingCount)", workerFilter == WorkerFilter.WORKING, Color(0xFF34D399)) { workerFilter = WorkerFilter.WORKING }
+                            QueueFilterChip("Paused ($pausedCount)", workerFilter == WorkerFilter.PAUSED, Color(0xFFFBBF24)) { workerFilter = WorkerFilter.PAUSED }
+                            QueueFilterChip("Errors ($errorCount)", workerFilter == WorkerFilter.ERROR, Color(0xFFFB7185)) { workerFilter = WorkerFilter.ERROR }
+                        }
 
-                Text(
-                    text = "Tap Eye icon or double-tap any row to view that device on screen",
-                    style = MaterialTheme.typography.labelSmall,
-                    color = Color(0xFF64748B),
-                    modifier = Modifier.padding(bottom = 4.dp)
-                )
+                        IconButton(
+                            onClick = {
+                                showFullQueue = false
+                                splitMode = StageSplitMode.FOCUS_FRONT
+                            },
+                            modifier = Modifier.testTag("toggle_queue_size_btn")
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.ExpandMore,
+                                contentDescription = "Collapse device queue",
+                                tint = Color(0xFF94A3B8)
+                            )
+                        }
+                    }
 
-                LazyColumn(
-                    modifier = Modifier.weight(1f).fillMaxWidth(),
-                    verticalArrangement = Arrangement.spacedBy(6.dp),
-                    contentPadding = PaddingValues(bottom = 8.dp)
-                ) {
-                    itemsIndexed(filteredWorkers, key = { _, pair -> pair.second.id }) { _, (index, vm) ->
-                        val rt = ms.runtimes[vm.id] ?: RuntimeOsState()
-                        WorkerQueueRow(
-                            index = index + 1,
-                            vm = vm,
-                            runtime = rt,
-                            isViewing = frontVm?.id == vm.id,
-                            onInspect = { onSelectFrontVm(vm.id) },
-                            onTogglePause = { onTogglePauseVm(vm.id) },
-                            onRemove = { onRemoveVm(vm.id) }
-                        )
+                    LazyColumn(
+                        modifier = Modifier.weight(1f).fillMaxWidth(),
+                        verticalArrangement = Arrangement.spacedBy(6.dp),
+                        contentPadding = PaddingValues(bottom = 8.dp)
+                    ) {
+                        itemsIndexed(filteredWorkers, key = { _, pair -> pair.second.id }) { _, (index, vm) ->
+                            val rt = ms.runtimes[vm.id] ?: RuntimeOsState()
+                            WorkerQueueRow(
+                                index = index + 1,
+                                vm = vm,
+                                runtime = rt,
+                                isViewing = frontVm?.id == vm.id,
+                                onInspect = {
+                                    onSelectFrontVm(vm.id)
+                                    showFullQueue = false
+                                    splitMode = StageSplitMode.FOCUS_FRONT
+                                },
+                                onTogglePause = { onTogglePauseVm(vm.id) },
+                                onRemove = { onRemoveVm(vm.id) }
+                            )
+                        }
                     }
                 }
             }
@@ -1590,7 +1796,13 @@ private fun FrontDeviceStage(
     onShowMessage: (String) -> Unit,
     onConnectOpenVpn: (OpenSourceVpnProvider, String, String) -> Unit = { _, _, _ -> },
     onDisconnectOpenVpn: () -> Unit = {},
-    onVpnBookPasswordChange: (String) -> Unit = {}
+    onVpnBookPasswordChange: (String) -> Unit = {},
+    requireVpnGate: Boolean = false,
+    vpnGateStatusText: String = "",
+    isVpnBusy: Boolean = false,
+    onRetryVpn: () -> Unit = {},
+    onOpenVpnModal: () -> Unit = {},
+    onAllowDirectIp: () -> Unit = {}
 ) {
     val systemVpnState by SystemVpnStateHolder.state.collectAsStateWithLifecycle()
     val androidVer = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
@@ -1663,7 +1875,13 @@ private fun FrontDeviceStage(
                         onBrowserError = onBrowserError,
                         onDisableVpn = {
                             onUpdateVm(vm.copy(vpnEnabled = false, vpnExitIp = "", vpnStatusLabel = "Direct"))
-                        }
+                        },
+                        requireVpnGate = requireVpnGate,
+                        vpnGateStatusText = vpnGateStatusText,
+                        isVpnBusy = isVpnBusy,
+                        onRetryVpn = onRetryVpn,
+                        onOpenVpnModal = onOpenVpnModal,
+                        onAllowDirectIp = onAllowDirectIp
                     )
                 } else if (runtime.openAppId == null) {
                     VirtualHomeScreen(
@@ -1734,7 +1952,13 @@ private fun FrontDeviceStage(
                         onBrowserError = onBrowserError,
                         onConnectOpenVpn = onConnectOpenVpn,
                         onDisconnectOpenVpn = onDisconnectOpenVpn,
-                        onVpnBookPasswordChange = onVpnBookPasswordChange
+                        onVpnBookPasswordChange = onVpnBookPasswordChange,
+                        requireVpnGate = requireVpnGate,
+                        vpnGateStatusText = vpnGateStatusText,
+                        isVpnBusy = isVpnBusy,
+                        onRetryVpn = onRetryVpn,
+                        onOpenVpnModal = onOpenVpnModal,
+                        onAllowDirectIp = onAllowDirectIp
                     )
                 }
 
@@ -1839,7 +2063,9 @@ private fun MultiBackgroundWebViewRunner(
     webViewPool: MultiWebViewPool,
     onBrowserLoaded: (Long, String, String, String?) -> Unit,
     onBrowserError: (Long, String?) -> Unit,
-    onWebCopy: (Long, String) -> Unit
+    onWebCopy: (Long, String) -> Unit,
+    requireVpnGate: Boolean = false,
+    vpnGateStatusText: String = ""
 ) {
     // Only extract lightweight power/visibility keys so timer countdowns & telemetry never re-trigger WebView loops
     val powerStateSignature = runningVms.associate { vm ->
@@ -1952,9 +2178,17 @@ private fun MultiBackgroundWebViewRunner(
                 systemVpnState.phase,
                 systemVpnState.exitIp,
                 systemVpnState.countryCode,
-                systemVpnState.timeZoneId
+                systemVpnState.timeZoneId,
+                requireVpnGate,
+                vpnGateStatusText
             ) {
-                webViewPool.syncAllTabsForVm(bgVm, engine, desktopMode)
+                webViewPool.syncAllTabsForVm(
+                    vm = bgVm,
+                    engine = engine,
+                    desktopMode = desktopMode,
+                    requireVpnGate = requireVpnGate,
+                    vpnGateStatusText = vpnGateStatusText
+                )
             }
 
             var bgRecreateNonce by remember(bgVm.id, activeTab.tabId, engine) { mutableIntStateOf(0) }
@@ -1990,7 +2224,9 @@ private fun MultiBackgroundWebViewRunner(
                                     } else {
                                         onBrowserError(bgVm.id, "Renderer paused to save memory")
                                     }
-                                }
+                                },
+                                requireVpnGate = requireVpnGate,
+                                vpnGateStatusText = vpnGateStatusText
                             ).apply {
                                 visibility = android.view.View.INVISIBLE
                             }

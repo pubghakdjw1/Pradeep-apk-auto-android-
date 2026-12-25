@@ -5,6 +5,8 @@ import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.content.Intent
+import android.net.ConnectivityManager
+import android.net.Network
 import android.net.VpnService
 import androidx.lifecycle.AndroidViewModel
 import androidx.lifecycle.viewModelScope
@@ -69,6 +71,7 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.sync.Semaphore
 import kotlinx.coroutines.sync.withPermit
+import java.io.File
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicInteger
 import kotlin.math.roundToInt
@@ -155,7 +158,9 @@ data class MultiSessionState(
     val focusedVmId: Long? = null,
     val masterVmId: Long? = null,
     val isVpnOperationBusy: Boolean = false,
-    val vpnOperationStatus: String = ""
+    val vpnOperationStatus: String = "",
+    val allowDirectHostIp: Boolean = false,
+    val pendingGateUrl: String? = null
 ) {
     fun isFieldUniqueEffective(category: FormFieldCategory?, fieldKey: String?): Boolean {
         if (fieldKey != null && fieldUniqueOverrides.containsKey(fieldKey)) {
@@ -437,18 +442,49 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     )
 
     private var didAutoBootOnLaunch = false
+    private var networkCallbackRegistered = false
+    private var hasSeenInitialNetwork = false
+    private val defaultNetworkCallback = object : ConnectivityManager.NetworkCallback() {
+        override fun onAvailable(network: Network) {
+            if (!hasSeenInitialNetwork) {
+                hasSeenInitialNetwork = true
+                return
+            }
+            // Wi-Fi <-> Mobile handoff or reconnect: flush stale sockets & re-check active VMs immediately
+            VmProxyNetworkPool.evictAllConnectionPools()
+            val activeIds = when (val route = runtimeState.value.route) {
+                is AppScreenRoute.MultiVmSession -> multiSessionFlow.value.runningVmIds
+                is AppScreenRoute.VirtualOsSession -> listOf(route.vmId)
+                else -> emptyList()
+            }
+            if (activeIds.isNotEmpty()) {
+                viewModelScope.launch {
+                    delay(800L)
+                    checkAndKeepAliveVms(activeIds)
+                }
+            }
+        }
+    }
 
     init {
         VmProxyNetworkPool.onInlineFailoverSwitched = { event ->
             handleInlineFailoverSwitched(event)
         }
+        runCatching {
+            val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+            if (cm != null) {
+                cm.registerDefaultNetworkCallback(defaultNetworkCallback)
+                networkCallbackRegistered = true
+            }
+        }
         viewModelScope.launch {
             repository.ensureDefaultVmSeeded()
+            BackgroundProxyPingPool.attachStorage(File(getApplication<Application>().filesDir, "ds_warm_vpn_pool.json"))
             BackgroundProxyPingPool.start(viewModelScope) {
                 val vmCountries = uiState.value.devices.map {
                     IdentityCountry.fromNameOrCode(it.personaCountry).isoAlpha2
                 }
-                (vmCountries + listOf("IN", "US", "GB", "PK", "AE", "SG", "JP", "DE")).distinct()
+                (vmCountries + listOf("US", "IN", "GB", "DE", "CA", "SG", "AU", "JP", "FR", "NL", "PK", "AE")).distinct()
             }
             combine(repository.allDevices, repository.hostPreferences) { devices, prefs ->
                 devices to prefs
@@ -460,6 +496,17 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 }
             }
         }
+    }
+
+    override fun onCleared() {
+        if (networkCallbackRegistered) {
+            runCatching {
+                val cm = getApplication<Application>().getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
+                cm?.unregisterNetworkCallback(defaultNetworkCallback)
+            }
+            networkCallbackRegistered = false
+        }
+        super.onCleared()
     }
 
     fun calculateStorageForCard(device: VirtualDeviceEntity): StorageBreakdown {
@@ -517,7 +564,14 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 customGpuRenderer = gpuRenderer,
                 customCountry = country
             )
-            showSnackbar("Created $brand $model (${country.code}) · $customName")
+            BackgroundProxyPingPool.warmCountryUrgent(country.isoAlpha2)
+            launchUniqueVpnAssignment(
+                targetIds = listOf(newId),
+                preferredCountryOverride = country,
+                syncCountryToVpn = false,
+                strictCountryLock = true
+            )
+            showSnackbar("Created $brand $model (${country.code}) · Auto-connecting ${country.code} VPN...")
             openCustomizer(newId)
         }
     }
@@ -526,7 +580,15 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         viewModelScope.launch {
             val vm = repository.createRandomVm()
             val ver = VirtualAndroidVersion.fromApi(vm.androidVersionApi)
-            showSnackbar("Random OS: ${vm.manufacturer} ${vm.deviceModel} · ${ver.label} · ${vm.storageQuotaGb}GB")
+            val country = IdentityCountry.fromNameOrCode(vm.personaCountry)
+            BackgroundProxyPingPool.warmCountryUrgent(country.isoAlpha2)
+            launchUniqueVpnAssignment(
+                targetIds = listOf(vm.id),
+                preferredCountryOverride = country,
+                syncCountryToVpn = false,
+                strictCountryLock = true
+            )
+            showSnackbar("Random OS: ${vm.manufacturer} ${vm.deviceModel} · ${ver.label} · Auto-connecting ${country.code} VPN")
             if (openCustomizerAfter) {
                 openCustomizer(vm.id)
             }
@@ -535,8 +597,16 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
 
     fun cloneVm(device: VirtualDeviceEntity) {
         viewModelScope.launch {
-            repository.cloneVm(device)
-            showSnackbar("Cloned ${device.name}")
+            val newId = repository.cloneVm(device)
+            val country = IdentityCountry.fromNameOrCode(device.personaCountry)
+            BackgroundProxyPingPool.warmCountryUrgent(country.isoAlpha2)
+            launchUniqueVpnAssignment(
+                targetIds = listOf(newId),
+                preferredCountryOverride = country,
+                syncCountryToVpn = false,
+                strictCountryLock = true
+            )
+            showSnackbar("Cloned ${device.name} · Auto-connecting unique ${country.code} VPN")
         }
     }
 
@@ -693,7 +763,21 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         }
 
         startTelemetryLoop(device)
-        if (device.hasActiveVpnRoute && LiveExitGeoRegistry.getForVm(device.id, device.vpnExitIp) == null) {
+        val desiredCountry = IdentityCountry.fromNameOrCode(device.personaCountry)
+        val exitIso = VmProxyHealthService.normalizeCountryIso(device.vpnExitCountry)
+        val strictLock = SystemVpnStateHolder.state.value.strictCountryLock
+        val needsAutoVpn = !device.hasActiveVpnRoute ||
+            device.vpnExitIp.isBlank() ||
+            (strictLock && exitIso.isNotBlank() && exitIso != desiredCountry.isoAlpha2)
+        if (needsAutoVpn) {
+            BackgroundProxyPingPool.warmCountryUrgent(desiredCountry.isoAlpha2)
+            launchUniqueVpnAssignment(
+                targetIds = listOf(device.id),
+                preferredCountryOverride = desiredCountry,
+                syncCountryToVpn = false,
+                strictCountryLock = true
+            )
+        } else if (LiveExitGeoRegistry.getForVm(device.id, device.vpnExitIp) == null) {
             refreshVmExitGeoQuietly(device)
         }
     }
@@ -726,7 +810,9 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
     private fun startTelemetryLoop(initialDevice: VirtualDeviceEntity) {
         telemetryJob?.cancel()
         telemetryJob = viewModelScope.launch {
+            var tick = 0
             while (true) {
+                tick++
                 val currentVm = uiState.value.activeVm ?: initialDevice
                 val runtime = runtimeState.value
                 val openAppsRam = runtime.recentApps.sumOf { VirtualAppCatalog.specFor(it).ramMb }
@@ -761,7 +847,12 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 }
 
+                // Single-VM VPN keep-alive watchdog: check health every ~20s & auto-failover if dead
                 val intervalMs = if (effectiveSmoothness(currentVm) == SmoothnessMode.ECO_LITE) 2500L else 1400L
+                val watchdogTicks = if (intervalMs >= 2500L) 8 else 14
+                if (tick % watchdogTicks == 0 && !multiSessionFlow.value.isVpnOperationBusy) {
+                    launch { checkAndKeepAliveVms(listOf(currentVm.id)) }
+                }
                 delay(intervalMs)
             }
         }
@@ -1511,6 +1602,26 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 )
             }
             runtimeState.update { it.copy(route = AppScreenRoute.MultiVmSession(newIds)) }
+            val desiredCountry = IdentityCountry.fromNameOrCode(dev.personaCountry)
+            val exitIso = VmProxyHealthService.normalizeCountryIso(dev.vpnExitCountry)
+            val strictLock = SystemVpnStateHolder.state.value.strictCountryLock
+            val otherIps = uiState.value.devices
+                .filter { it.id != vmId && it.id in ms.runningVmIds && it.vpnExitIp.isNotBlank() }
+                .map { it.vpnExitIp }
+                .toSet()
+            val needsVpn = !dev.hasActiveVpnRoute ||
+                dev.vpnExitIp.isBlank() ||
+                dev.vpnExitIp in otherIps ||
+                (strictLock && exitIso.isNotBlank() && exitIso != desiredCountry.isoAlpha2)
+            if (needsVpn) {
+                BackgroundProxyPingPool.warmCountryUrgent(desiredCountry.isoAlpha2)
+                launchUniqueVpnAssignment(
+                    targetIds = listOf(vmId),
+                    preferredCountryOverride = desiredCountry,
+                    syncCountryToVpn = false,
+                    strictCountryLock = strictLock
+                )
+            }
             showSnackbar("Added ${dev.name} (${newIds.size} Live)")
         }
     }
@@ -1657,8 +1768,65 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 error.contains("EOF", ignoreCase = true) ||
                 error.contains("Tunnel", ignoreCase = true)
             if (looksLikeProxyDrop) {
-                autoFailoverDeadVmProxy(vmId)
+                val isHardDrop = !error.contains("timeout", ignoreCase = true) ||
+                    error.contains("Failed to connect", ignoreCase = true) ||
+                    error.contains("refused", ignoreCase = true) ||
+                    error.contains("blocklisted", ignoreCase = true) ||
+                    error.contains("Certificate", ignoreCase = true)
+                autoFailoverDeadVmProxy(vmId, hardDrop = isHardDrop)
             }
+        }
+    }
+
+    fun reportSingleVmBrowserError(vmId: Long, error: String?) {
+        if (error == null) return
+        val looksLikeProxyDrop = error.contains("Unreachable", ignoreCase = true) ||
+            error.contains("502", ignoreCase = true) ||
+            error.contains("Proxy", ignoreCase = true) ||
+            error.contains("SOCKS", ignoreCase = true) ||
+            error.contains("timeout", ignoreCase = true) ||
+            error.contains("Failed to connect", ignoreCase = true) ||
+            error.contains("Certificate", ignoreCase = true) ||
+            error.contains("SSL", ignoreCase = true) ||
+            error.contains("blocklisted", ignoreCase = true) ||
+            error.contains("Handshake", ignoreCase = true) ||
+            error.contains("reset", ignoreCase = true) ||
+            error.contains("refused", ignoreCase = true) ||
+            error.contains("EOF", ignoreCase = true) ||
+            error.contains("Tunnel", ignoreCase = true)
+        if (looksLikeProxyDrop) {
+            val isHardDrop = !error.contains("timeout", ignoreCase = true) ||
+                error.contains("Failed to connect", ignoreCase = true) ||
+                error.contains("refused", ignoreCase = true) ||
+                error.contains("blocklisted", ignoreCase = true) ||
+                error.contains("Certificate", ignoreCase = true)
+            autoFailoverDeadVmProxy(vmId, hardDrop = isHardDrop)
+        }
+    }
+
+    fun reportSingleVmBrowserError(vmId: Long, error: String?) {
+        if (error == null) return
+        val looksLikeProxyDrop = error.contains("Unreachable", ignoreCase = true) ||
+            error.contains("502", ignoreCase = true) ||
+            error.contains("Proxy", ignoreCase = true) ||
+            error.contains("SOCKS", ignoreCase = true) ||
+            error.contains("timeout", ignoreCase = true) ||
+            error.contains("Failed to connect", ignoreCase = true) ||
+            error.contains("Certificate", ignoreCase = true) ||
+            error.contains("SSL", ignoreCase = true) ||
+            error.contains("blocklisted", ignoreCase = true) ||
+            error.contains("Handshake", ignoreCase = true) ||
+            error.contains("reset", ignoreCase = true) ||
+            error.contains("refused", ignoreCase = true) ||
+            error.contains("EOF", ignoreCase = true) ||
+            error.contains("Tunnel", ignoreCase = true)
+        if (looksLikeProxyDrop) {
+            val isHardDrop = !error.contains("timeout", ignoreCase = true) ||
+                error.contains("Failed to connect", ignoreCase = true) ||
+                error.contains("refused", ignoreCase = true) ||
+                error.contains("blocklisted", ignoreCase = true) ||
+                error.contains("Certificate", ignoreCase = true)
+            autoFailoverDeadVmProxy(vmId, hardDrop = isHardDrop)
         }
     }
 
@@ -1703,10 +1871,10 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         }
     }
 
-    private fun autoFailoverDeadVmProxy(vmId: Long) {
+    private fun autoFailoverDeadVmProxy(vmId: Long, hardDrop: Boolean = false) {
         val now = System.currentTimeMillis()
         val prevAt = lastFailoverAtMs[vmId] ?: 0L
-        val requiredCooldown = failoverBackoffMs[vmId] ?: 4_000L
+        val requiredCooldown = failoverBackoffMs[vmId] ?: 3_000L
         if (now - prevAt < requiredCooldown) return
         if (!activeFailoverVmIds.add(vmId)) return
         lastFailoverAtMs[vmId] = now
@@ -1721,7 +1889,7 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 val failedHost = vm.vpnHost.trim()
                 val failedPort = vm.vpnPort
-                BackgroundProxyPingPool.markNodeFailed(failedHost, failedPort, hardDrop = true)
+                BackgroundProxyPingPool.markNodeFailed(failedHost, failedPort, hardDrop = hardDrop)
 
                 // Always preserve the VM's locked country (vpnExitCountry first, then personaCountry)
                 val lockedIso = VmProxyHealthService.normalizeCountryIso(vm.vpnExitCountry).takeIf { it.length == 2 }
@@ -1734,27 +1902,44 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                     .toSet()
                 val badHostPort = setOf("$failedHost:$failedPort")
 
-                val replacement = BackgroundProxyPingPool.pickBestLiveNodeForCountry(
+                // 1. Instant 0ms swap from pre-warmed same-country pool first so user feels zero disconnect
+                val instantBackup = BackgroundProxyPingPool.getTopNodesForCountry(
                     countryIso = lockedIso,
-                    excludedExitIps = otherIps,
-                    excludeHostPorts = badHostPort,
-                    allowFreshFetch = true
-                ) ?: BackgroundProxyPingPool.pickBestLiveNodeForCountry(
-                    countryIso = lockedIso,
-                    excludedExitIps = emptySet(),
-                    excludeHostPorts = badHostPort,
-                    allowFreshFetch = false
-                )
+                    excludeExitIps = otherIps,
+                    excludeHostPorts = badHostPort
+                ).firstOrNull()
+                    ?: BackgroundProxyPingPool.pickBestCachedFallbackForCountry(
+                        countryIso = lockedIso,
+                        excludeHostPorts = badHostPort
+                    )
+
+                if (instantBackup != null && BackgroundProxyPingPool.getTopNodesForCountry(lockedIso).size < 6) {
+                    BackgroundProxyPingPool.warmCountryUrgent(lockedIso)
+                }
+
+                val replacement = instantBackup
+                    ?: BackgroundProxyPingPool.pickBestLiveNodeForCountry(
+                        countryIso = lockedIso,
+                        excludedExitIps = otherIps,
+                        excludeHostPorts = badHostPort,
+                        allowFreshFetch = true
+                    )
+                    ?: BackgroundProxyPingPool.pickBestLiveNodeForCountry(
+                        countryIso = lockedIso,
+                        excludedExitIps = emptySet(),
+                        excludeHostPorts = badHostPort,
+                        allowFreshFetch = false
+                    )
 
                 if (replacement == null) {
-                    // Exponential backoff instead of permanent lockout so future retries still recover
-                    val nextBackoff = ((failoverBackoffMs[vmId] ?: 4_000L) * 2L).coerceAtMost(30_000L)
+                    BackgroundProxyPingPool.warmCountryUrgent(lockedIso)
+                    val nextBackoff = ((failoverBackoffMs[vmId] ?: 3_000L) * 2L).coerceAtMost(20_000L)
                     failoverBackoffMs[vmId] = nextBackoff
                     multiSessionFlow.update { ms ->
                         val curRt = ms.runtimes[vmId] ?: return@update ms
                         ms.copy(
                             runtimes = ms.runtimes + (vmId to curRt.copy(
-                                workerActivity = "Searching live $lockedIso node..."
+                                workerActivity = "Warming backup $lockedIso node..."
                             ))
                         )
                     }
@@ -2455,6 +2640,49 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         )
     }
 
+    fun setAllowDirectHostIp(allow: Boolean) {
+        multiSessionFlow.update {
+            it.copy(
+                allowDirectHostIp = allow,
+                vpnOperationStatus = if (allow) {
+                    "Direct host IP temporarily allowed (Kill-Switch OFF)"
+                } else {
+                    "Real-IP Kill-Switch ON — sites wait for VPN"
+                }
+            )
+        }
+        showSnackbar(
+            if (allow) "Direct host IP allowed for unconnected VMs"
+            else "Real-IP Kill-Switch enabled"
+        )
+    }
+
+    fun retryConnectSessionVpn() {
+        val ms = multiSessionFlow.value
+        val targetIds = ms.runningVmIds.ifEmpty { return }
+        val strictLock = SystemVpnStateHolder.state.value.strictCountryLock
+        launchUniqueVpnAssignment(
+            targetIds = targetIds,
+            preferredCountryOverride = null,
+            syncCountryToVpn = false,
+            strictCountryLock = strictLock
+        )
+    }
+
+    fun retryConnectSingleVmVpn(vmId: Long) {
+        viewModelScope.launch {
+            val vm = uiState.value.devices.find { it.id == vmId } ?: dao.getDeviceById(vmId) ?: return@launch
+            val country = IdentityCountry.fromNameOrCode(vm.personaCountry)
+            BackgroundProxyPingPool.warmCountryUrgent(country.isoAlpha2)
+            launchUniqueVpnAssignment(
+                targetIds = listOf(vmId),
+                preferredCountryOverride = country,
+                syncCountryToVpn = false,
+                strictCountryLock = true
+            )
+        }
+    }
+
     private fun launchUniqueVpnAssignment(
         targetIds: List<Long>,
         preferredCountryOverride: IdentityCountry?,
@@ -2464,234 +2692,347 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
         if (targetIds.isEmpty()) return
         vpnAssignJob?.cancel()
         vpnAssignJob = viewModelScope.launch {
-            val devices = targetIds.mapNotNull { id ->
-                uiState.value.devices.find { it.id == id } ?: dao.getDeviceById(id)
-            }
-            if (devices.isEmpty()) return@launch
+            BackgroundProxyPingPool.setPausedForInteractiveConnect(true)
+            try {
+                val devices = targetIds.mapNotNull { id ->
+                    uiState.value.devices.find { it.id == id } ?: dao.getDeviceById(id)
+                }
+                if (devices.isEmpty()) return@launch
 
-            val effectiveStrict = strictCountryLock || (preferredCountryOverride != null && !syncCountryToVpn)
-            val countByDesiredIso = LinkedHashMap<String, Int>()
-            devices.forEach { dev ->
-                val iso = preferredCountryOverride?.isoAlpha2
-                    ?: IdentityCountry.fromNameOrCode(dev.personaCountry).isoAlpha2
-                countByDesiredIso[iso] = (countByDesiredIso[iso] ?: 0) + 1
-            }
+                val effectiveStrict = strictCountryLock || (preferredCountryOverride != null && !syncCountryToVpn)
+                val devicesByDesiredIso = LinkedHashMap<String, MutableList<VirtualDeviceEntity>>()
+                devices.forEach { dev ->
+                    val iso = preferredCountryOverride?.isoAlpha2
+                        ?: IdentityCountry.fromNameOrCode(dev.personaCountry).isoAlpha2
+                    devicesByDesiredIso.getOrPut(iso) { mutableListOf() }.add(dev)
+                }
 
-            val existingOtherIps = uiState.value.devices
-                .filter { it.id !in targetIds && it.hasActiveVpnRoute && it.vpnExitIp.isNotBlank() }
-                .map { it.vpnExitIp }
-                .toSet()
+                val existingOtherIps = uiState.value.devices
+                    .filter { it.id !in targetIds && it.hasActiveVpnRoute && it.vpnExitIp.isNotBlank() }
+                    .map { it.vpnExitIp }
+                    .toSet()
 
-            val countryBanner = when {
-                preferredCountryOverride != null -> "${preferredCountryOverride.displayName} (${preferredCountryOverride.code})"
-                countByDesiredIso.size == 1 -> countByDesiredIso.keys.first()
-                else -> countByDesiredIso.keys.joinToString("/")
-            }
-            val lockLabel = if (effectiveStrict) "Strict Lock" else "Auto"
-            multiSessionFlow.update {
-                it.copy(
-                    isVpnOperationBusy = true,
-                    vpnOperationStatus = "Fetching $countryBanner ($lockLabel) VPN nodes for ${devices.size} device(s)..."
-                )
-            }
+                val countryBanner = when {
+                    preferredCountryOverride != null -> "${preferredCountryOverride.displayName} (${preferredCountryOverride.code})"
+                    devicesByDesiredIso.size == 1 -> devicesByDesiredIso.keys.first()
+                    else -> devicesByDesiredIso.keys.joinToString("/")
+                }
+                val lockLabel = if (effectiveStrict) "Strict Lock" else "Auto"
+                multiSessionFlow.update {
+                    it.copy(
+                        isVpnOperationBusy = true,
+                        vpnOperationStatus = "Securing $countryBanner ($lockLabel) VPNs: 0/${devices.size} live..."
+                    )
+                }
 
-            val poolByCountry = LinkedHashMap<String, List<VerifiedIpResult>>()
-            val (hostIp, _) = VmProxyHealthService.verifyDirectHostIp()
-            val perCountryFetched = coroutineScope {
-                countByDesiredIso.entries.map { (iso, needed) ->
-                    async {
-                        // 1. Check pre-warmed lowest-ping background pool first & re-ping live right now
-                        val warmCached = BackgroundProxyPingPool.getTopNodesForCountry(
-                            countryIso = iso,
-                            excludeExitIps = existingOtherIps
-                        ).take(needed + 6)
-                        val liveWarm = if (warmCached.isNotEmpty()) {
-                            coroutineScope {
-                                warmCached.map { cached ->
-                                    async {
-                                        val check = VmProxyHealthService.verifyProxy(
-                                            endpoint = cached.endpoint,
-                                            blockedDirectIp = hostIp
-                                        )
-                                        if (check.success && check.exitIp.isNotBlank()) {
-                                            val merged = check.copy(
-                                                countryCode = check.countryCode.ifBlank { cached.countryCode },
-                                                countryName = check.countryName.ifBlank { cached.countryName },
-                                                city = check.city.ifBlank { cached.city },
-                                                timeZoneId = check.timeZoneId.ifBlank { cached.timeZoneId },
-                                                latitude = check.latitude ?: cached.latitude,
-                                                longitude = check.longitude ?: cached.longitude
+                val assignLock = Any()
+                val assignedDeviceIds = HashSet<Long>()
+                val usedExitIps = HashSet<String>(existingOtherIps)
+                val deviceIndexMap = devices.mapIndexed { idx, d -> d.id to idx }.toMap()
+                val assignedCounter = AtomicInteger(0)
+                val countryMatchCounter = AtomicInteger(0)
+                val sharedReuseCounter = AtomicInteger(0)
+                val poolByCountry = java.util.concurrent.ConcurrentHashMap<String, MutableList<VerifiedIpResult>>()
+
+                suspend fun applyLiveNodeToVm(
+                    dev: VirtualDeviceEntity,
+                    chosen: VerifiedIpResult,
+                    desiredIso: String,
+                    sharedNode: Boolean
+                ) {
+                    val chosenIso = VmProxyHealthService.normalizeCountryIso(chosen.countryCode)
+                    if (chosenIso.equals(desiredIso, ignoreCase = true)) {
+                        countryMatchCounter.incrementAndGet()
+                    }
+                    if (sharedNode) {
+                        sharedReuseCounter.incrementAndGet()
+                    }
+                    LiveExitGeoRegistry.recordVerifiedResult(dev.id, chosen)
+                    LiveVmProxyEndpointRegistry.record(dev.id, chosen.endpoint, chosen.exitIp)
+                    consecutiveProbeFailures.remove(dev.id)
+                    failoverBackoffMs.remove(dev.id)
+                    liveProxyMetrics[dev.id] = Triple(chosen.latencyMs, chosen.throughputMbps, chosen.stabilityScore)
+                    val speedTag = if (chosen.throughputMbps >= 0.1) " · ${"%.1f".format(chosen.throughputMbps)}Mb" else ""
+
+                    var updatedVm = dev.copy(
+                        vpnEnabled = true,
+                        vpnProtocol = chosen.endpoint.protocol.key,
+                        vpnHost = chosen.endpoint.host,
+                        vpnPort = chosen.endpoint.port,
+                        vpnUsername = chosen.endpoint.username,
+                        vpnPassword = chosen.endpoint.password,
+                        vpnExitIp = chosen.exitIp,
+                        vpnExitCountry = chosenIso.ifBlank { chosen.countryCode },
+                        vpnLatencyMs = chosen.latencyMs,
+                        vpnStatusLabel = if (sharedNode) {
+                            "${chosen.endpoint.protocol.key} · ${chosen.exitIp} ($desiredIso Lock$speedTag)"
+                        } else {
+                            "${chosen.endpoint.protocol.key} · ${chosen.exitIp}$speedTag"
+                        }
+                    )
+
+                    if (!effectiveStrict && syncCountryToVpn && chosen.countryCode.isNotBlank()) {
+                        val matchedCountry = matchIdentityCountryByCode(chosen.countryCode)
+                        if (matchedCountry != null && !matchedCountry.displayName.equals(dev.personaCountry, ignoreCase = true)) {
+                            val idx = deviceIndexMap[dev.id] ?: 0
+                            val freshPersona = VirtualIdentityCatalog.generateUniquePersona(
+                                seedOffset = idx * 11,
+                                country = matchedCountry
+                            )
+                            updatedVm = updatedVm.copy(
+                                personaFirstName = freshPersona.firstName,
+                                personaLastName = freshPersona.lastName,
+                                personaUsername = freshPersona.username,
+                                personaEmail = freshPersona.email,
+                                personaPhone = freshPersona.phone,
+                                personaAddress = freshPersona.streetAddress,
+                                personaCity = freshPersona.city,
+                                personaState = freshPersona.state,
+                                personaPinCode = freshPersona.pinCode,
+                                personaCountry = freshPersona.country,
+                                personaDob = freshPersona.dob,
+                                personaGender = freshPersona.gender
+                            )
+                        }
+                    }
+                    repository.updateVm(updatedVm)
+                    val nowAssigned = assignedCounter.incrementAndGet()
+                    multiSessionFlow.update {
+                        it.copy(
+                            vpnOperationStatus = "Connected $nowAssigned/${devices.size} $countryBanner VPNs (${chosen.exitIp} · ${chosen.latencyMs}ms)"
+                        )
+                    }
+                    // Auto-load any URL that was blocked by the kill-switch gate while connecting
+                    val gateUrl = multiSessionFlow.value.pendingGateUrl
+                    if (!gateUrl.isNullOrBlank()) {
+                        _syncEvents.tryEmit(MultiSyncCommand.NavigateUrl(sourceVmId = -1L, url = gateUrl))
+                    }
+                }
+
+                suspend fun tryProgressiveAssign(iso: String, node: VerifiedIpResult) {
+                    val chosenIso = VmProxyHealthService.normalizeCountryIso(node.countryCode)
+                    val devToAssign: VirtualDeviceEntity? = synchronized(assignLock) {
+                        if (node.exitIp.isBlank() || !usedExitIps.add(node.exitIp)) {
+                            null
+                        } else {
+                            val exactQueue = devicesByDesiredIso[chosenIso]
+                            val desiredQueue = devicesByDesiredIso[iso]
+                            val candidate = exactQueue?.firstOrNull { it.id !in assignedDeviceIds }
+                                ?: desiredQueue?.firstOrNull { it.id !in assignedDeviceIds }
+                                ?: if (!effectiveStrict) devices.firstOrNull { it.id !in assignedDeviceIds } else null
+                            if (candidate != null) {
+                                assignedDeviceIds.add(candidate.id)
+                            }
+                            candidate
+                        }
+                    }
+                    if (devToAssign != null) {
+                        val desiredIso = preferredCountryOverride?.isoAlpha2
+                            ?: IdentityCountry.fromNameOrCode(devToAssign.personaCountry).isoAlpha2
+                        applyLiveNodeToVm(devToAssign, node, desiredIso, sharedNode = false)
+                    }
+                }
+
+                val (hostIp, _) = VmProxyHealthService.verifyDirectHostIp()
+                coroutineScope {
+                    devicesByDesiredIso.entries.map { (iso, isoDevices) ->
+                        async {
+                            val needed = isoDevices.size
+                            val bucket = poolByCountry.getOrPut(iso) { mutableListOf() }
+
+                            // 1. ZERO-WAIT INSTANT CONNECT: immediately assign any recently verified cached nodes!
+                            val warmAll = BackgroundProxyPingPool.getTopNodesForCountry(
+                                countryIso = iso,
+                                excludeExitIps = existingOtherIps
+                            )
+                            if (warmAll.size < 10) {
+                                BackgroundProxyPingPool.warmCountryUrgent(iso)
+                            }
+                            val instantReady = warmAll.filter {
+                                BackgroundProxyPingPool.isNodeFreshForInstantUse(it)
+                            }.take(needed + 2)
+                            instantReady.forEach { ready ->
+                                synchronized(bucket) { bucket.add(ready) }
+                                tryProgressiveAssign(iso, ready)
+                            }
+
+                            // 2. For any leftover VMs without a fresh cached node, softly verify stale persisted nodes in parallel
+                            val afterInstantNeeded = synchronized(assignLock) {
+                                isoDevices.count { it.id !in assignedDeviceIds }
+                            }
+                            val warmStale = if (afterInstantNeeded > 0) {
+                                warmAll.filterNot { node ->
+                                    instantReady.any { it.exitIp == node.exitIp }
+                                }.take(afterInstantNeeded + 6)
+                            } else emptyList()
+                            val liveWarm = if (warmStale.isNotEmpty()) {
+                                coroutineScope {
+                                    warmStale.map { cached ->
+                                        async {
+                                            val check = VmProxyHealthService.verifyProxy(
+                                                endpoint = cached.endpoint,
+                                                blockedDirectIp = hostIp
                                             )
-                                            if (merged.timeZoneId.isBlank() || merged.countryCode.isBlank()) {
-                                                VmProxyHealthService.enrichGeoForIp(merged)
+                                            if (check.success && check.exitIp.isNotBlank()) {
+                                                val merged = check.copy(
+                                                    countryCode = check.countryCode.ifBlank { cached.countryCode },
+                                                    countryName = check.countryName.ifBlank { cached.countryName },
+                                                    city = check.city.ifBlank { cached.city },
+                                                    timeZoneId = check.timeZoneId.ifBlank { cached.timeZoneId },
+                                                    latitude = check.latitude ?: cached.latitude,
+                                                    longitude = check.longitude ?: cached.longitude,
+                                                    throughputMbps = cached.throughputMbps
+                                                )
+                                                val enriched = if (merged.timeZoneId.isBlank() || merged.countryCode.isBlank()) {
+                                                    VmProxyHealthService.enrichGeoForIp(merged)
+                                                } else {
+                                                    merged
+                                                }
+                                                synchronized(bucket) { bucket.add(enriched) }
+                                                tryProgressiveAssign(iso, enriched)
+                                                enriched
                                             } else {
-                                                merged
+                                                val isHard = check.error.contains("refused", ignoreCase = true) ||
+                                                    check.error.contains("blocklisted", ignoreCase = true) ||
+                                                    check.error.contains("Transparent", ignoreCase = true)
+                                                BackgroundProxyPingPool.markNodeFailed(cached.endpoint.host, cached.endpoint.port, hardDrop = isHard)
+                                                null
                                             }
-                                        } else {
-                                            BackgroundProxyPingPool.evictNode(cached.endpoint.host, cached.endpoint.port)
-                                            null
+                                        }
+                                    }.awaitAll().filterNotNull()
+                                }
+                            } else emptyList()
+
+                            if (liveWarm.isNotEmpty()) {
+                                BackgroundProxyPingPool.recordVerifiedNodes(liveWarm)
+                            }
+
+                            // 2. Fetch fresh country nodes fast (no blocking Mbps probe) & assign progressively!
+                            val stillNeeded = synchronized(assignLock) {
+                                isoDevices.count { it.id !in assignedDeviceIds }
+                            }
+                            if (stillNeeded > 0) {
+                                val excludeIps = synchronized(assignLock) { usedExitIps.toSet() }
+                                val fresh = VmProxyHealthService.findWorkingUniqueProxies(
+                                    neededCount = stillNeeded.coerceAtLeast(1) + 2,
+                                    preferredCountryCode = iso,
+                                    excludedExitIps = excludeIps,
+                                    strictCountryOnly = effectiveStrict,
+                                    measureSpeed = false,
+                                    onNodeVerified = { verifiedNode ->
+                                        synchronized(bucket) { bucket.add(verifiedNode) }
+                                        viewModelScope.launch {
+                                            tryProgressiveAssign(iso, verifiedNode)
                                         }
                                     }
-                                }.awaitAll().filterNotNull().sortedWith(BackgroundProxyPingPool.anonymityFirstComparator)
+                                )
+                                if (fresh.isNotEmpty()) {
+                                    BackgroundProxyPingPool.recordVerifiedNodes(fresh)
+                                    fresh.forEach { node ->
+                                        synchronized(bucket) {
+                                            if (bucket.none { it.exitIp == node.exitIp }) {
+                                                bucket.add(node)
+                                            }
+                                        }
+                                        tryProgressiveAssign(iso, node)
+                                    }
+                                }
                             }
-                        } else emptyList()
-
-                        if (liveWarm.isNotEmpty()) {
-                            BackgroundProxyPingPool.recordVerifiedNodes(liveWarm)
                         }
-
-                        // 2. Fetch fresh country nodes only if warm pool had fewer live nodes than needed
-                        val combined = if (liveWarm.size >= needed) {
-                            liveWarm
-                        } else {
-                            val excludeIps = existingOtherIps + liveWarm.map { it.exitIp }
-                            val fresh = VmProxyHealthService.findWorkingUniqueProxies(
-                                neededCount = (needed - liveWarm.size).coerceAtLeast(1) + 2,
-                                preferredCountryCode = iso,
-                                excludedExitIps = excludeIps,
-                                strictCountryOnly = effectiveStrict
-                            )
-                            if (fresh.isNotEmpty()) {
-                                BackgroundProxyPingPool.recordVerifiedNodes(fresh)
-                            }
-                            (liveWarm + fresh).distinctBy { it.exitIp }.sortedWith(BackgroundProxyPingPool.anonymityFirstComparator)
-                        }
-                        iso to combined
-                    }
-                }.awaitAll()
-            }
-            perCountryFetched.forEach { (iso, list) ->
-                poolByCountry[iso] = list
-            }
-
-            val totalCountryMatched = poolByCountry.values.sumOf { it.size }
-            if (!effectiveStrict && totalCountryMatched < devices.size) {
-                val alreadyFound = existingOtherIps + poolByCountry.values.flatten().map { it.exitIp }
-                val extraGlobal = VmProxyHealthService.findWorkingUniqueProxies(
-                    neededCount = (devices.size - totalCountryMatched).coerceAtLeast(1),
-                    preferredCountryCode = null,
-                    excludedExitIps = alreadyFound,
-                    strictCountryOnly = false
-                )
-                if (extraGlobal.isNotEmpty()) {
-                    BackgroundProxyPingPool.recordVerifiedNodes(extraGlobal)
+                    }.awaitAll()
                 }
-                poolByCountry["*"] = extraGlobal
-            }
 
-            val allocations = allocateProxiesForDevices(
-                devices = devices,
-                poolByCountry = poolByCountry,
-                preferredOverrideIso = preferredCountryOverride?.isoAlpha2,
-                strictCountryOnly = effectiveStrict
-            )
-
-            var assignedCount = 0
-            var sharedReuseCount = 0
-            var countryMatchCount = 0
-
-            devices.forEachIndexed { idx, dev ->
-                val desiredIso = preferredCountryOverride?.isoAlpha2
-                    ?: IdentityCountry.fromNameOrCode(dev.personaCountry).isoAlpha2
-                val alloc = allocations[dev.id]
-
-                if (alloc == null) {
-                    LiveExitGeoRegistry.clearVm(dev.id)
-                    LiveVmProxyEndpointRegistry.clear(dev.id)
-                    consecutiveProbeFailures.remove(dev.id)
-                    repository.updateVm(
-                        dev.copy(
-                            vpnEnabled = false,
-                            vpnHost = "",
-                            vpnPort = 0,
-                            vpnUsername = "",
-                            vpnPassword = "",
-                            vpnExitIp = "",
-                            vpnExitCountry = "",
-                            vpnLatencyMs = 0,
-                            vpnStatusLabel = if (effectiveStrict) "No $desiredIso node (Direct)" else "Direct Host IP"
+                // 3. Reuse verified same-country nodes for any leftover VMs when strict lock has fewer unique IPs than VMs
+                val remainingAfterFirstPass = synchronized(assignLock) {
+                    devices.filter { it.id !in assignedDeviceIds }
+                }
+                if (remainingAfterFirstPass.isNotEmpty()) {
+                    val mergedPools = LinkedHashMap<String, List<VerifiedIpResult>>()
+                    poolByCountry.forEach { (iso, list) ->
+                        mergedPools[iso] = synchronized(list) {
+                            list.distinctBy { it.exitIp }.sortedWith(BackgroundProxyPingPool.anonymityFirstComparator)
+                        }
+                    }
+                    if (!effectiveStrict) {
+                        val alreadyFound = synchronized(assignLock) { usedExitIps.toSet() }
+                        val extraGlobal = VmProxyHealthService.findWorkingUniqueProxies(
+                            neededCount = remainingAfterFirstPass.size,
+                            preferredCountryCode = null,
+                            excludedExitIps = alreadyFound,
+                            strictCountryOnly = false,
+                            measureSpeed = false
                         )
+                        if (extraGlobal.isNotEmpty()) {
+                            BackgroundProxyPingPool.recordVerifiedNodes(extraGlobal)
+                            mergedPools["*"] = extraGlobal
+                        }
+                    }
+                    val fallbackAllocations = allocateProxiesForDevices(
+                        devices = remainingAfterFirstPass,
+                        poolByCountry = mergedPools,
+                        preferredOverrideIso = preferredCountryOverride?.isoAlpha2,
+                        strictCountryOnly = effectiveStrict
                     )
-                    return@forEachIndexed
-                }
-
-                val chosen = alloc.result
-                assignedCount++
-                if (alloc.sharedCountryNode) sharedReuseCount++
-                val chosenIso = VmProxyHealthService.normalizeCountryIso(chosen.countryCode)
-                if (chosenIso.equals(desiredIso, ignoreCase = true)) {
-                    countryMatchCount++
-                }
-                LiveExitGeoRegistry.recordVerifiedResult(dev.id, chosen)
-                LiveVmProxyEndpointRegistry.record(dev.id, chosen.endpoint, chosen.exitIp)
-                consecutiveProbeFailures.remove(dev.id)
-                failoverBackoffMs.remove(dev.id)
-                liveProxyMetrics[dev.id] = Triple(chosen.latencyMs, chosen.throughputMbps, chosen.stabilityScore)
-                val speedTag = if (chosen.throughputMbps >= 0.1) " · ${"%.1f".format(chosen.throughputMbps)}Mb" else ""
-
-                var updatedVm = dev.copy(
-                    vpnEnabled = true,
-                    vpnProtocol = chosen.endpoint.protocol.key,
-                    vpnHost = chosen.endpoint.host,
-                    vpnPort = chosen.endpoint.port,
-                    vpnUsername = chosen.endpoint.username,
-                    vpnPassword = chosen.endpoint.password,
-                    vpnExitIp = chosen.exitIp,
-                    vpnExitCountry = chosenIso.ifBlank { chosen.countryCode },
-                    vpnLatencyMs = chosen.latencyMs,
-                    vpnStatusLabel = if (alloc.sharedCountryNode) {
-                        "${chosen.endpoint.protocol.key} · ${chosen.exitIp} ($desiredIso Lock$speedTag)"
-                    } else {
-                        "${chosen.endpoint.protocol.key} · ${chosen.exitIp}$speedTag"
-                    }
-                )
-
-                if (!effectiveStrict && syncCountryToVpn && chosen.countryCode.isNotBlank()) {
-                    val matchedCountry = matchIdentityCountryByCode(chosen.countryCode)
-                    if (matchedCountry != null && !matchedCountry.displayName.equals(dev.personaCountry, ignoreCase = true)) {
-                        val freshPersona = VirtualIdentityCatalog.generateUniquePersona(
-                            seedOffset = idx * 11,
-                            country = matchedCountry
-                        )
-                        updatedVm = updatedVm.copy(
-                            personaFirstName = freshPersona.firstName,
-                            personaLastName = freshPersona.lastName,
-                            personaUsername = freshPersona.username,
-                            personaEmail = freshPersona.email,
-                            personaPhone = freshPersona.phone,
-                            personaAddress = freshPersona.streetAddress,
-                            personaCity = freshPersona.city,
-                            personaState = freshPersona.state,
-                            personaPinCode = freshPersona.pinCode,
-                            personaCountry = freshPersona.country,
-                            personaDob = freshPersona.dob,
-                            personaGender = freshPersona.gender
-                        )
+                    remainingAfterFirstPass.forEach { dev ->
+                        val desiredIso = preferredCountryOverride?.isoAlpha2
+                            ?: IdentityCountry.fromNameOrCode(dev.personaCountry).isoAlpha2
+                        val alloc = fallbackAllocations[dev.id]
+                        if (alloc != null) {
+                            val claimed = synchronized(assignLock) { assignedDeviceIds.add(dev.id) }
+                            if (claimed) {
+                                applyLiveNodeToVm(dev, alloc.result, desiredIso, sharedNode = alloc.sharedCountryNode)
+                            }
+                        } else {
+                            val stillUnassigned = synchronized(assignLock) { dev.id !in assignedDeviceIds }
+                            if (stillUnassigned) {
+                                LiveExitGeoRegistry.clearVm(dev.id)
+                                LiveVmProxyEndpointRegistry.clear(dev.id)
+                                consecutiveProbeFailures.remove(dev.id)
+                                repository.updateVm(
+                                    dev.copy(
+                                        vpnEnabled = false,
+                                        vpnHost = "",
+                                        vpnPort = 0,
+                                        vpnUsername = "",
+                                        vpnPassword = "",
+                                        vpnExitIp = "",
+                                        vpnExitCountry = "",
+                                        vpnLatencyMs = 0,
+                                        vpnStatusLabel = if (effectiveStrict) "Gate ON · Waiting $desiredIso" else "Direct Host IP"
+                                    )
+                                )
+                            }
+                        }
                     }
                 }
-                repository.updateVm(updatedVm)
-            }
 
-            val unassignedCount = (devices.size - assignedCount).coerceAtLeast(0)
-            val summary = when {
-                assignedCount == 0 && effectiveStrict ->
-                    "0 live $countryBanner nodes responded — strict lock kept all ${devices.size} VMs Direct (use Open-Source VPN or Custom Proxies)"
-                assignedCount == 0 ->
-                    "0 public proxies responded — devices are still on Direct Host IP. Start Orbot or paste Custom Proxies."
-                unassignedCount > 0 ->
-                    "Assigned $countryMatchCount/$assignedCount $countryBanner IPs ($unassignedCount missing country node kept Direct)"
-                sharedReuseCount > 0 ->
-                    "$countryBanner Strict Lock: $assignedCount/${devices.size} active ($countryMatchCount exact match, ${assignedCount - sharedReuseCount} unique IPs)"
-                else ->
-                    "Aligned $assignedCount/${devices.size} VMs ($countryMatchCount country-matched unique IPs)"
+                val assignedCount = assignedCounter.get()
+                val countryMatchCount = countryMatchCounter.get()
+                val sharedReuseCount = sharedReuseCounter.get()
+                val unassignedCount = (devices.size - assignedCount).coerceAtLeast(0)
+                val summary = when {
+                    assignedCount == 0 && effectiveStrict ->
+                        "0 live $countryBanner nodes responded — Real-IP Kill-Switch kept all ${devices.size} VMs protected. Tap Retry or Open-Source VPN."
+                    assignedCount == 0 ->
+                        "0 public proxies responded — tap Retry, Open-Source VPN, or Allow Direct IP."
+                    unassignedCount > 0 ->
+                        "Connected $countryMatchCount/$assignedCount $countryBanner IPs ($unassignedCount waiting · Kill-Switch ON)"
+                    sharedReuseCount > 0 ->
+                        "$countryBanner Lock: $assignedCount/${devices.size} live ($countryMatchCount match, ${assignedCount - sharedReuseCount} unique IPs)"
+                    else ->
+                        "Connected $assignedCount/${devices.size} unique $countryBanner VPN IPs"
+                }
+                multiSessionFlow.update {
+                    it.copy(
+                        isVpnOperationBusy = false,
+                        vpnOperationStatus = summary,
+                        pendingGateUrl = if (assignedCount > 0 && unassignedCount == 0) null else it.pendingGateUrl
+                    )
+                }
+                showSnackbar(summary)
+            } finally {
+                BackgroundProxyPingPool.setPausedForInteractiveConnect(false)
             }
-            multiSessionFlow.update {
-                it.copy(
-                    isVpnOperationBusy = false,
-                    vpnOperationStatus = summary
-                )
-            }
-            showSnackbar(summary)
         }
     }
 
@@ -3095,9 +3436,12 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                     )
                 )
             }
+            BackgroundProxyPingPool.warmCountryUrgent(country.isoAlpha2)
+            val warmReady = BackgroundProxyPingPool.getTopNodesForCountry(country.isoAlpha2).size
             showSnackbar(
-                if (targetIds.size > 1) "${country.displayName} (${country.defaultTimeZoneId}) profile, GPS & fetching ${country.code} VPN IPs..."
-                else "${country.displayName} (${country.defaultTimeZoneId}) profile, GPS & fetching ${country.code} IP..."
+                if (warmReady > 0) "${country.displayName} (${country.code}) — instant connect from $warmReady warm nodes"
+                else if (targetIds.size > 1) "${country.displayName} (${country.defaultTimeZoneId}) — securing ${country.code} VPN IPs..."
+                else "${country.displayName} (${country.defaultTimeZoneId}) — securing ${country.code} IP..."
             )
             launchUniqueVpnAssignment(
                 targetIds = targetIds,
@@ -3313,7 +3657,14 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                     workerActivity = "Opening $cleanLabel"
                 )
             }
-            ms.copy(runtimes = updated)
+            val sysConnected = SystemVpnStateHolder.state.value.isConnected
+            val needsGateRemember = !ms.allowDirectHostIp && !sysConnected && ms.runningVmIds.any { id ->
+                uiState.value.devices.find { it.id == id }?.hasActiveVpnRoute != true
+            }
+            ms.copy(
+                runtimes = updated,
+                pendingGateUrl = if (needsGateRemember) resolved else null
+            )
         }
         val msAfter = multiSessionFlow.value
         val activeTargets = msAfter.runningVmIds.filter { msAfter.runtimes[it]?.workerStatus != WorkerStatus.PAUSED }
@@ -4105,56 +4456,92 @@ class DroidSpaceViewModel(application: Application) : AndroidViewModel(applicati
                 }
                 multiSessionFlow.update { it.copy(runtimes = updated) }
 
-                // Every ~28s, proactively health-check active VM proxies in parallel.
-                // Require 2 consecutive probe failures before swapping so momentary jitter never drops a good node!
-                if (tick % 8 == 0 && !ms.isVpnOperationBusy) {
-                    launch {
-                        val activeProxied = ms.runningVmIds.mapNotNull { id ->
-                            devs[id]?.let { LiveVmProxyEndpointRegistry.resolveEffectiveVm(it) }?.takeIf {
-                                it.hasActiveVpnRoute &&
-                                    !it.vpnProtocol.equals(VmVpnProtocol.ORBOT_TOR.key, ignoreCase = true)
+                // Every ~21s, proactively health-check active VM proxies in parallel & keep reserves warm.
+                if (tick % 6 == 0 && !ms.isVpnOperationBusy) {
+                    launch { checkAndKeepAliveVms(ms.runningVmIds) }
+                }
+            }
+        }
+    }
+
+    /**
+     * Unified keep-alive watchdog for both Single-VM and Multi-VM sessions:
+     * - Replenishes the background warm backup pool whenever an active country drops below 8 ready nodes.
+     * - Automatically reconnects any active VM that lost its VPN route while Kill-Switch is ON.
+     * - Probes live active tunnels softly (3 consecutive transient failures or 1 hard socket/cert drop)
+     *   and silently rotates to a pre-warmed backup node in the exact same country.
+     */
+    private suspend fun checkAndKeepAliveVms(targetIds: List<Long>) {
+        if (targetIds.isEmpty() || multiSessionFlow.value.isVpnOperationBusy) return
+        val devs = uiState.value.devices.associateBy { it.id }
+        val allowDirect = multiSessionFlow.value.allowDirectHostIp
+
+        val missingRouteIds = mutableListOf<Long>()
+        val activeProxied = mutableListOf<VirtualDeviceEntity>()
+        targetIds.forEach { id ->
+            val raw = devs[id] ?: return@forEach
+            val effective = LiveVmProxyEndpointRegistry.resolveEffectiveVm(raw)
+            val desiredIso = VmProxyHealthService.normalizeCountryIso(effective.vpnExitCountry).takeIf { it.length == 2 }
+                ?: IdentityCountry.fromNameOrCode(effective.personaCountry).isoAlpha2
+            if (BackgroundProxyPingPool.getTopNodesForCountry(desiredIso).size < 8) {
+                BackgroundProxyPingPool.warmCountryUrgent(desiredIso)
+            }
+            if (!effective.hasActiveVpnRoute || effective.vpnExitIp.isBlank()) {
+                if (!allowDirect) missingRouteIds += id
+            } else if (!effective.vpnProtocol.equals(VmVpnProtocol.ORBOT_TOR.key, ignoreCase = true)) {
+                activeProxied += effective
+            }
+        }
+
+        if (missingRouteIds.isNotEmpty() && !multiSessionFlow.value.isVpnOperationBusy) {
+            launchUniqueVpnAssignment(
+                targetIds = missingRouteIds,
+                preferredCountryOverride = null,
+                syncCountryToVpn = false,
+                strictCountryLock = SystemVpnStateHolder.state.value.strictCountryLock
+            )
+        }
+
+        if (activeProxied.isEmpty()) return
+        val (hostIp, _) = VmProxyHealthService.verifyDirectHostIp()
+        val probeSem = Semaphore(6)
+        coroutineScope {
+            activeProxied.map { vm ->
+                async {
+                    probeSem.withPermit {
+                        val ep = ParsedProxyEndpoint(
+                            protocol = VmVpnProtocol.fromKey(vm.vpnProtocol),
+                            host = vm.vpnHost.trim(),
+                            port = vm.vpnPort,
+                            username = vm.vpnUsername,
+                            password = vm.vpnPassword
+                        )
+                        val probe = VmProxyHealthService.verifyProxy(ep, blockedDirectIp = hostIp)
+                        if (probe.success) {
+                            consecutiveProbeFailures[vm.id] = 0
+                            BackgroundProxyPingPool.markNodePassed(ep, probe.latencyMs)
+                            val prevMetrics = liveProxyMetrics[vm.id]
+                            liveProxyMetrics[vm.id] = Triple(
+                                probe.latencyMs,
+                                prevMetrics?.second ?: 0.0,
+                                prevMetrics?.third ?: 70
+                            )
+                        } else {
+                            val isHard = probe.error.contains("refused", ignoreCase = true) ||
+                                probe.error.contains("blocklisted", ignoreCase = true) ||
+                                probe.error.contains("Transparent", ignoreCase = true)
+                            val fails = (consecutiveProbeFailures[vm.id] ?: 0) + 1
+                            consecutiveProbeFailures[vm.id] = fails
+                            val shouldSwap = isHard || fails >= 3
+                            BackgroundProxyPingPool.markNodeFailed(ep.host, ep.port, hardDrop = shouldSwap)
+                            if (shouldSwap) {
+                                consecutiveProbeFailures[vm.id] = 0
+                                autoFailoverDeadVmProxy(vm.id, hardDrop = shouldSwap)
                             }
-                        }
-                        if (activeProxied.isEmpty()) return@launch
-                        val (hostIp, _) = VmProxyHealthService.verifyDirectHostIp()
-                        val probeSem = Semaphore(6)
-                        coroutineScope {
-                            activeProxied.map { vm ->
-                                async {
-                                    probeSem.withPermit {
-                                        val ep = ParsedProxyEndpoint(
-                                            protocol = VmVpnProtocol.fromKey(vm.vpnProtocol),
-                                            host = vm.vpnHost.trim(),
-                                            port = vm.vpnPort,
-                                            username = vm.vpnUsername,
-                                            password = vm.vpnPassword
-                                        )
-                                        val probe = VmProxyHealthService.verifyProxy(ep, blockedDirectIp = hostIp)
-                                        if (probe.success) {
-                                            consecutiveProbeFailures[vm.id] = 0
-                                            BackgroundProxyPingPool.markNodePassed(ep, probe.latencyMs)
-                                            val prevMetrics = liveProxyMetrics[vm.id]
-                                            liveProxyMetrics[vm.id] = Triple(
-                                                probe.latencyMs,
-                                                prevMetrics?.second ?: 0.0,
-                                                prevMetrics?.third ?: 70
-                                            )
-                                        } else {
-                                            val fails = (consecutiveProbeFailures[vm.id] ?: 0) + 1
-                                            consecutiveProbeFailures[vm.id] = fails
-                                            BackgroundProxyPingPool.markNodeFailed(ep.host, ep.port, hardDrop = fails >= 2)
-                                            if (fails >= 2) {
-                                                consecutiveProbeFailures[vm.id] = 0
-                                                autoFailoverDeadVmProxy(vm.id)
-                                            }
-                                        }
-                                    }
-                                }
-                            }.awaitAll()
                         }
                     }
                 }
-            }
+            }.awaitAll()
         }
     }
 }

@@ -160,7 +160,11 @@ fun OpenSourceVpnControlPanel(
                 modifier = Modifier.fillMaxWidth().testTag("background_ping_pool_banner")
             ) {
                 Text(
-                    text = "Auto-Ping Pool: ${poolState.summaryBadgeText()}",
+                    text = if (poolState.totalLiveNodes > 0) {
+                        "Instant Warm Pool: ${poolState.summaryBadgeText()}"
+                    } else {
+                        "Warm Pool: ${poolState.summaryBadgeText()}"
+                    },
                     style = MaterialTheme.typography.labelSmall,
                     color = if (poolState.totalLiveNodes > 0) Color(0xFF34D399) else Color(0xFF38BDF8),
                     maxLines = 2,
@@ -212,16 +216,36 @@ fun OpenSourceVpnControlPanel(
                     horizontalArrangement = Arrangement.spacedBy(6.dp)
                 ) {
                     vpnState.availableCountries.forEach { code ->
+                        val normIso = VmProxyHealthService.normalizeCountryIso(code)
+                        val warmCount = if (code == "AUTO") poolState.totalLiveNodes else (poolState.liveCountByCountry[normIso] ?: 0)
+                        val bestPing = if (code == "AUTO") null else poolState.bestPingByCountry[normIso]
+                        val chipText = when {
+                            code == "AUTO" && warmCount > 0 -> "Auto ($warmCount)"
+                            code == "AUTO" -> "Auto (Any Country)"
+                            warmCount > 0 && bestPing != null -> "$code · $warmCount (${bestPing}ms)"
+                            warmCount > 0 -> "$code · $warmCount"
+                            else -> code
+                        }
                         FilterChip(
                             selected = selectedCountry.equals(code, ignoreCase = true),
-                            onClick = { selectedCountry = code },
+                            onClick = {
+                                selectedCountry = code
+                                if (code != "AUTO") {
+                                    BackgroundProxyPingPool.warmCountryUrgent(code)
+                                }
+                            },
                             leadingIcon = if (code == "AUTO") {
                                 { Icon(Icons.Default.Public, contentDescription = null, modifier = Modifier.size(14.dp)) }
                             } else null,
                             label = {
                                 Text(
-                                    text = if (code == "AUTO") "Auto (Any Country)" else code,
-                                    style = MaterialTheme.typography.labelSmall
+                                    text = chipText,
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (warmCount > 0 && !selectedCountry.equals(code, ignoreCase = true)) {
+                                        Color(0xFF34D399)
+                                    } else {
+                                        Color.Unspecified
+                                    }
                                 )
                             },
                             modifier = Modifier.testTag("open_vpn_country_${code.lowercase()}")
